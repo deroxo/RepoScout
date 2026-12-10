@@ -94,7 +94,6 @@ def extract_keywords_fallback(requirement: str) -> list[str]:
                 if term not in matched:
                     matched.append(term)
 
-    # Extract ASCII technical tokens (e.g. FastAPI, Next.js, RBAC, GraphQL, PDF, OCR)
     ascii_tokens = re.findall(r"[a-zA-Z][a-zA-Z0-9+#._-]{1,24}", requirement)
     for tok in ascii_tokens:
         cleaned = tok.strip("._-").lower()
@@ -116,9 +115,8 @@ def build_fallback_queries(requirement: str, language: str | None = None) -> lis
     elif keywords:
         queries.append(" ".join(keywords))
     else:
-        # Clean Chinese requirement directly as GitHub search supports Unicode
         cleaned = re.sub(r"[^\w\u4e00-\u9fff\s-]+", " ", requirement).strip()
-        queries.append(cleaned[:80] or "awesome open source")
+        queries.append(cleaned[:80] or "open source framework")
 
     deduped: list[str] = []
     for q in queries:
@@ -132,16 +130,16 @@ async def plan_github_queries(
     requirement: str,
     config: RuntimeConfig,
     language: str | None = None,
-) -> list[str]:
-    """Use LLM when configured to turn a business requirement into 2-3 high-precision GitHub search queries."""
+) -> tuple[list[str], str]:
+    """Use LLM when configured to plan 2-3 GitHub queries; returns (queries, fallback_reason)."""
     if not (config.llm_api_key.strip() and config.llm_api_base.strip()):
-        return build_fallback_queries(requirement, language=language)
+        return build_fallback_queries(requirement, language=language), ""
 
     system_prompt = (
         "You are an expert GitHub open-source researcher. Convert the user's business or technical "
         "requirement into 2 to 3 concise, high-recall English GitHub repository search queries "
         "(keywords only, DO NOT include qualifiers like stars: or language: because the system adds them). "
-        "Each query should be 2 to 4 impactful keywords targeting real GitHub repository names, descriptions, and topics. "
+        "Target real engineering codebases rather than curated lists. "
         'Return STRICT JSON: {"queries": ["query 1", "query 2", "query 3"]}.'
     )
     user_prompt = f"User requirement: {requirement}"
@@ -162,6 +160,7 @@ async def plan_github_queries(
         ],
     }
 
+    fallback_reason = ""
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(endpoint, headers=headers, json=payload)
@@ -171,17 +170,20 @@ async def plan_github_queries(
             parsed = _extract_json(content)
             queries = parsed.get("queries", []) if isinstance(parsed, dict) else []
             cleaned = [
-                re.sub(r"\b(stars|language|fork|archived):\S+", "", str(q)).strip()
+                re.sub(r"\b(stars|language|fork|archived|pushed):\S+", "", str(q)).strip()
                 for q in queries
                 if str(q).strip()
             ]
             cleaned = [q for q in cleaned if q]
             if cleaned:
-                return cleaned[:3]
-    except Exception:
-        pass
+                return cleaned[:3], ""
+            fallback_reason = "LLM 检索词规划返回格式异常，已自动切回本地词库策略"
+    except httpx.HTTPStatusError as exc:
+        fallback_reason = f"LLM 检索词规划调用失败（HTTP {exc.response.status_code}），已降级为本地词库策略"
+    except Exception as exc:
+        fallback_reason = f"LLM 检索词规划连接异常（{type(exc).__name__}），已降级为本地词库策略"
 
-    return build_fallback_queries(requirement, language=language)
+    return build_fallback_queries(requirement, language=language), fallback_reason
 
 
 def _extract_json(text: str) -> dict | list | None:

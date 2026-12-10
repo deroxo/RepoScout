@@ -9,9 +9,17 @@
     currentComparison: null,
     activeDrawerRepo: null,
     activeDrawerTab: "overview",
+    activeFilePreview: null,
+    attachedFiles: new Set(),
+    qaHistory: [],
+    repoAnalysisHistory: [],
+    readmeRawMode: false,
     isStreaming: false,
+    abortController: null,
     config: null,
   };
+
+  const DEFAULT_TAGS = ["待验证", "核心复用", "架构参考", "已选用"];
 
   const PROVIDER_PRESETS = {
     openai: { base: "https://api.openai.com/v1", model: "gpt-4o-mini" },
@@ -32,12 +40,99 @@
       .replaceAll("'", "&#39;");
   }
 
-  function formatEmphasis(str) {
-    return escapeHtml(str).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  function formatInlineMarkdown(str) {
+    let out = escapeHtml(str);
+    out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+    out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    return out;
+  }
+
+  function renderCleanMarkdown(raw) {
+    if (!raw || !raw.trim()) {
+      return "<p>该仓库未提供 README 或抓取为空。</p>";
+    }
+    // Strip noisy HTML badge wrappers & shields.io markdown images
+    let text = raw
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<img[^>]*>/gi, "")
+      .replace(/<\/?(div|p|span|center|picture|source|a|br|hr|table|tr|td|th|thead|tbody|details|summary)[^>]*>/gi, "\n")
+      .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, "")
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, "");
+
+    const lines = text.split(/\r?\n/);
+    const out = [];
+    let inCode = false;
+    let codeBuf = [];
+    let inList = false;
+
+    const closeList = () => {
+      if (inList) {
+        out.push("</ul>");
+        inList = false;
+      }
+    };
+
+    for (const rawLine of lines) {
+      const line = rawLine.trimEnd();
+      if (line.trim().startsWith("```")) {
+        closeList();
+        if (inCode) {
+          out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+          codeBuf = [];
+          inCode = false;
+        } else {
+          inCode = true;
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(rawLine);
+        continue;
+      }
+
+      const trimmed = line.trim();
+      if (!trimmed) {
+        closeList();
+        continue;
+      }
+
+      const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
+      if (heading) {
+        closeList();
+        const level = heading[1].length;
+        out.push(`<h${level}>${formatInlineMarkdown(heading[2])}</h${level}>`);
+        continue;
+      }
+
+      if (trimmed.startsWith(">")) {
+        closeList();
+        out.push(`<blockquote>${formatInlineMarkdown(trimmed.replace(/^>\s*/, ""))}</blockquote>`);
+        continue;
+      }
+
+      const bullet = trimmed.match(/^[-*•]\s+(.+)$/);
+      if (bullet) {
+        if (!inList) {
+          out.push("<ul>");
+          inList = true;
+        }
+        out.push(`<li>${formatInlineMarkdown(bullet[1])}</li>`);
+        continue;
+      }
+
+      closeList();
+      out.push(`<p>${formatInlineMarkdown(trimmed)}</p>`);
+    }
+
+    if (inCode && codeBuf.length) {
+      out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+    }
+    closeList();
+    return out.join("") || "<p>README 内容为空。</p>";
   }
 
   function formatStars(num) {
-    if (num >= 10000) return `${(num / 1000).toFixed(1)}k`;
     if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
     return String(num);
   }
@@ -60,6 +155,22 @@
     }
     el.textContent = msg;
     el.classList.remove("is-hidden");
+  }
+
+  function showFallbackNotice(msg) {
+    const el = $("fallback-banner");
+    if (!msg) {
+      el.classList.add("is-hidden");
+      el.textContent = "";
+      return;
+    }
+    el.textContent = `引擎提示：${msg}`;
+    el.classList.remove("is-hidden");
+  }
+
+  function encodeRepoPath(fullName) {
+    const [owner, repo] = fullName.split("/");
+    return `${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
   }
 
   // ---- Navigation ----
@@ -108,7 +219,7 @@
       const rl = data.github_rate_limit || {};
       const box = $("rate-limit-box");
       if (rl.core_remaining !== null && rl.core_remaining !== undefined) {
-        box.innerHTML = `GitHub API 剩余额度：<strong>${rl.core_remaining} / ${rl.core_limit}</strong>（核心请求），搜索剩余 <strong>${rl.search_remaining ?? "-"} / ${rl.search_limit ?? "-"}</strong>`;
+        box.innerHTML = `GitHub API 剩余额度：<strong>${rl.core_remaining} / ${rl.core_limit}</strong>（核心请求），搜索剩余 <strong>${rl.search_remaining ?? "-"} / ${rl.search_limit ?? "-"}</strong>（README/清单优先走免额度通道）`;
       } else {
         box.textContent = "暂无法获取 GitHub API 实时额度状态。";
       }
@@ -119,6 +230,7 @@
 
   async function openSettingsModal() {
     $("settings-backdrop").classList.remove("is-hidden");
+    $("settings-test-result").classList.add("is-hidden");
     await loadSystemStatus();
     try {
       const resp = await fetch("/api/settings");
@@ -129,7 +241,7 @@
       $("cfg-llm-model").value = cfg.llm_model || "gpt-4o-mini";
       $("hint-github-token").textContent = cfg.has_github_token
         ? `当前已配置：${cfg.github_token_preview}（留空保持不变，输入 clear 清空）`
-        : "当前未配置 Token（匿名访问每小时限 60 次请求）";
+        : "当前未配置 Token（匿名访问每小时限 60 次核心请求，系统已自动启用省流模式）";
       $("hint-llm-key").textContent = cfg.has_llm_api_key
         ? `当前已配置：${cfg.llm_api_key_preview}（留空保持不变，输入 clear 清空）`
         : "当前未配置 LLM Key，系统将使用本地规则引擎进行分析";
@@ -140,6 +252,46 @@
 
   function closeSettingsModal() {
     $("settings-backdrop").classList.add("is-hidden");
+  }
+
+  async function testSettingsConnection() {
+    const btn = $("settings-test-btn");
+    const box = $("settings-test-result");
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+    box.classList.remove("is-hidden");
+    box.textContent = "正在验证 GitHub API 与 LLM 连通性...";
+
+    const payload = {
+      llm_api_base: $("cfg-llm-base").value.trim() || null,
+      llm_model: $("cfg-llm-model").value.trim() || null,
+    };
+    const ghVal = $("cfg-github-token").value.trim();
+    if (ghVal) payload.github_token = ghVal;
+    const keyVal = $("cfg-llm-key").value.trim();
+    if (keyVal) payload.llm_api_key = keyVal;
+
+    try {
+      const resp = await fetch("/api/settings/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "测试接口异常");
+
+      const ghCls = data.github_ok ? "test-line-ok" : "test-line-err";
+      const llmCls = data.llm_ok === true ? "test-line-ok" : data.llm_ok === false ? "test-line-err" : "test-line-info";
+      box.innerHTML = `
+        <div class="${ghCls}">• GitHub：${escapeHtml(data.github_message)}</div>
+        <div class="${llmCls}">• LLM：${escapeHtml(data.llm_message)}</div>
+      `;
+    } catch (err) {
+      box.innerHTML = `<div class="test-line-err">测试失败：${escapeHtml(err.message)}</div>`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "测试连接";
+    }
   }
 
   async function saveSettings(e) {
@@ -206,6 +358,7 @@
 
   async function loadSessionDetail(sessionId) {
     showError("");
+    showFallbackNotice("");
     try {
       const resp = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
       if (!resp.ok) throw new Error("加载历史会话失败");
@@ -234,6 +387,17 @@
     tags.innerHTML = queries.map((q) => `<span class="query-tag">${escapeHtml(q)}</span>`).join("");
   }
 
+  function stopDiscoverStream() {
+    if (state.abortController) {
+      state.abortController.abort();
+      state.abortController = null;
+      $("progress-spinner").classList.add("is-hidden");
+      $("btn-stop-discover").classList.add("is-hidden");
+      $("progress-message").textContent = `已手动停止（保留已解析的 ${state.discoverResults.length} 个项目）`;
+      showToast("已停止当前爬取任务");
+    }
+  }
+
   async function handleDiscoverSubmit(e) {
     e.preventDefault();
     if (state.isStreaming) return;
@@ -244,9 +408,11 @@
     }
 
     showError("");
+    showFallbackNotice("");
     state.isStreaming = true;
     state.discoverResults = [];
     state.currentRequirement = requirement;
+    state.abortController = new AbortController();
 
     const btn = $("btn-start-discover");
     btn.disabled = true;
@@ -254,6 +420,7 @@
 
     $("progress-panel").classList.remove("is-hidden");
     $("progress-spinner").classList.remove("is-hidden");
+    $("btn-stop-discover").classList.remove("is-hidden");
     $("progress-message").textContent = "正在拆解需求并规划检索策略...";
     $("progress-counter").textContent = "";
     $("progress-fill").style.width = "10%";
@@ -261,6 +428,7 @@
     $("results-section").classList.add("is-hidden");
     $("results-grid").innerHTML = "";
 
+    const updatedVal = $("filter-updated-days").value;
     const payload = {
       requirement,
       language: $("filter-language").value || null,
@@ -268,7 +436,10 @@
       limit: Number($("filter-limit").value || 6),
       sort_by: $("filter-sort").value || "best-match",
       include_archived: false,
+      exclude_awesome: $("filter-exclude-awesome").checked,
+      updated_within_days: updatedVal ? Number(updatedVal) : null,
       use_cache: true,
+      cache_ttl_hours: 24,
     };
 
     try {
@@ -276,6 +447,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
+        signal: state.abortController.signal,
       });
 
       if (!resp.ok || !resp.body) {
@@ -313,12 +485,16 @@
         }
       }
     } catch (err) {
-      showError(err.message || "爬取分析连接中断");
+      if (err.name !== "AbortError") {
+        showError(err.message || "爬取分析连接中断");
+      }
     } finally {
       state.isStreaming = false;
+      state.abortController = null;
       btn.disabled = false;
       btn.textContent = "开始爬取与分析";
       $("progress-spinner").classList.add("is-hidden");
+      $("btn-stop-discover").classList.add("is-hidden");
       loadRecentSessions();
       refreshLibraryCount();
     }
@@ -335,6 +511,8 @@
       $("progress-message").textContent = data.message;
       $("progress-fill").style.width = "18%";
       renderQueries(data.queries || []);
+    } else if (eventName === "fallback_warning") {
+      showFallbackNotice(data.message || "LLM 调用异常，已自动降级为本地规则分析");
     } else if (eventName === "repo_result") {
       state.discoverResults.push(data.item);
       const pct = Math.min(95, Math.round(25 + (data.completed / Math.max(1, data.total)) * 70));
@@ -348,6 +526,7 @@
       $("progress-fill").style.width = "100%";
       $("progress-message").textContent = data.message || "分析完成";
       $("progress-spinner").classList.add("is-hidden");
+      $("btn-stop-discover").classList.add("is-hidden");
       if (!state.discoverResults.length) {
         showError(data.message || "未找到符合条件的仓库。");
       } else {
@@ -373,11 +552,13 @@
     }
 
     showError("");
+    showFallbackNotice("");
     const btn = $("btn-start-direct");
     btn.disabled = true;
     btn.textContent = "分析中...";
     $("progress-panel").classList.remove("is-hidden");
     $("progress-spinner").classList.remove("is-hidden");
+    $("btn-stop-discover").classList.add("is-hidden");
     $("progress-message").textContent = `正在抓取并分析 ${repos.length} 个指定 GitHub 仓库...`;
     $("progress-fill").style.width = "45%";
     $("queries-bar").classList.add("is-hidden");
@@ -402,6 +583,8 @@
       }
       state.currentRequirement = requirement;
       state.discoverResults = data;
+      const fb = data.find((d) => d.analysis && d.analysis.fallback_reason);
+      if (fb) showFallbackNotice(fb.analysis.fallback_reason);
       $("progress-fill").style.width = "100%";
       $("progress-message").textContent = `已完成 ${data.length} 个指定项目的深度分析`;
       $("progress-spinner").classList.add("is-hidden");
@@ -413,6 +596,35 @@
     } finally {
       btn.disabled = false;
       btn.textContent = "立即分析指定项目";
+    }
+  }
+
+  // ---- Batch Export ----
+  async function exportBatch(format) {
+    if (!state.discoverResults.length) return;
+    try {
+      const resp = await fetch("/api/export/batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          requirement: state.currentRequirement,
+          format,
+          items: sortRepos(state.discoverResults, $("results-sort-select").value),
+        }),
+      });
+      if (!resp.ok) throw new Error("批量导出失败");
+      const text = await resp.text();
+      const ext = format === "markdown" ? "md" : format;
+      const mime =
+        format === "csv"
+          ? "text/csv;charset=utf-8"
+          : format === "json"
+            ? "application/json;charset=utf-8"
+            : "text/markdown;charset=utf-8";
+      downloadTextFile(`reposcout_results.${ext}`, text, mime);
+      showToast(`已导出 ${format.toUpperCase()} 文件`);
+    } catch (err) {
+      showToast(err.message);
     }
   }
 
@@ -467,8 +679,13 @@
       .join("");
 
     const stackTags = (a.architecture.tech_stack || [])
-      .slice(0, 4)
+      .slice(0, 3)
       .map((t) => `<span class="badge">${escapeHtml(t)}</span>`)
+      .join("");
+
+    const userTagsHtml = (item.user_tags || [])
+      .slice(0, 3)
+      .map((t) => `<span class="badge badge-user-tag">#${escapeHtml(t)}</span>`)
       .join("");
 
     const pushedText = h.days_since_push !== null ? `${h.days_since_push}天前更新` : "近期";
@@ -492,6 +709,7 @@
           <span class="badge badge-ref">${escapeHtml(a.reference_type)}</span>
           <span class="badge ${healthClass}">健康度 ${h.total_score} · ${escapeHtml(h.grade)}</span>
           ${stackTags}
+          ${userTagsHtml}
         </div>
 
         <p class="card-summary">${escapeHtml(a.match_summary)}</p>
@@ -510,6 +728,7 @@
           <span>Forks ${formatStars(r.forks)}</span>
           <span>${escapeHtml(h.license_type)}</span>
           <span>${escapeHtml(pushedText)}</span>
+          ${item.user_note ? `<span>含笔记</span>` : ""}
         </div>
 
         <div class="card-footer">
@@ -573,9 +792,15 @@
     });
   }
 
-  function encodeRepoPath(fullName) {
-    const [owner, repo] = fullName.split("/");
-    return `${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  function syncItemAcrossState(updated) {
+    const fn = updated.repo.full_name;
+    for (const list of [state.discoverResults, state.libraryRepos]) {
+      const idx = list.findIndex((it) => it.repo.full_name === fn);
+      if (idx >= 0) list[idx] = updated;
+    }
+    if (state.activeDrawerRepo && state.activeDrawerRepo.repo.full_name === fn) {
+      state.activeDrawerRepo = updated;
+    }
   }
 
   async function toggleBookmark(fullName, bookmarked) {
@@ -616,10 +841,12 @@
   async function loadLibrary() {
     const q = $("library-search").value.trim();
     const lang = $("library-lang-filter").value;
+    const tag = $("library-tag-filter").value;
     const bookmarkedOnly = $("library-bookmarked-only").checked;
     const params = new URLSearchParams();
     if (q) params.set("q", q);
     if (lang) params.set("language", lang);
+    if (tag) params.set("tag", tag);
     if (bookmarkedOnly) params.set("bookmarked_only", "true");
 
     try {
@@ -627,7 +854,9 @@
       if (!resp.ok) return;
       const items = await resp.json();
       state.libraryRepos = items;
-      $("library-count").textContent = String(items.length);
+      if (!q && !lang && !tag && !bookmarkedOnly) {
+        $("library-count").textContent = String(items.length);
+      }
 
       const grid = $("library-grid");
       const empty = $("library-empty");
@@ -645,9 +874,15 @@
   }
 
   // ---- Drawer Deep Dive ----
-  function openDrawer(item) {
+  async function openDrawer(item) {
     state.activeDrawerRepo = item;
     state.activeDrawerTab = "overview";
+    state.activeFilePreview = null;
+    state.attachedFiles = new Set();
+    state.qaHistory = [];
+    state.repoAnalysisHistory = [];
+    state.readmeRawMode = false;
+
     $("drawer-title").textContent = item.repo.full_name;
     $("drawer-subtitle").textContent = item.analysis.one_liner;
     $("drawer-link-github").href = item.repo.html_url;
@@ -659,11 +894,82 @@
     });
     renderDrawerBody();
     $("drawer-backdrop").classList.remove("is-hidden");
+
+    // Preload analysis perspective history in background
+    try {
+      const resp = await fetch(`/api/repos/${encodeRepoPath(item.repo.full_name)}/history`);
+      if (resp.ok) {
+        state.repoAnalysisHistory = await resp.json();
+        if (state.activeDrawerTab === "ask") renderDrawerBody();
+      }
+    } catch {
+      // ignore
+    }
   }
 
   function closeDrawer() {
     $("drawer-backdrop").classList.add("is-hidden");
     state.activeDrawerRepo = null;
+  }
+
+  async function refreshActiveRepo() {
+    const item = state.activeDrawerRepo;
+    if (!item) return;
+    const btn = $("drawer-btn-refresh");
+    btn.disabled = true;
+    btn.textContent = "刷新中...";
+    try {
+      const resp = await fetch(`/api/repos/${encodeRepoPath(item.repo.full_name)}/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requirement: item.requirement || state.currentRequirement || "" }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "重新爬取失败");
+      syncItemAcrossState(data);
+      $("drawer-subtitle").textContent = data.analysis.one_liner;
+      renderDrawerBody();
+      renderDiscoverResults();
+      if (state.view === "library") loadLibrary();
+      showToast(`已刷新 ${data.repo.full_name} 的最新数据`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "重新爬取";
+    }
+  }
+
+  async function previewRepoFile(filePath) {
+    const item = state.activeDrawerRepo;
+    if (!item) return;
+    state.activeFilePreview = { path: filePath, loading: true, content: "", truncated: false, error: "" };
+    renderDrawerBody();
+
+    try {
+      const resp = await fetch(
+        `/api/repos/${encodeRepoPath(item.repo.full_name)}/file?path=${encodeURIComponent(filePath)}`
+      );
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "读取文件失败");
+      state.activeFilePreview = {
+        path: data.path,
+        loading: false,
+        content: data.content,
+        truncated: data.truncated,
+        source: data.source,
+        error: "",
+      };
+    } catch (err) {
+      state.activeFilePreview = {
+        path: filePath,
+        loading: false,
+        content: "",
+        truncated: false,
+        error: err.message,
+      };
+    }
+    renderDrawerBody();
   }
 
   function renderDrawerBody() {
@@ -696,6 +1002,12 @@
           <span class="badge badge-health-good">健康度 ${h.total_score}/100 (${escapeHtml(h.grade)})</span>
           <span class="badge">分析引擎：${a.analysis_mode === "llm" ? "LLM 深度分析" : "本地规则引擎"}</span>
         </div>
+
+        ${
+          a.fallback_reason
+            ? `<div class="notice-banner" style="margin:0;">${escapeHtml(a.fallback_reason)}</div>`
+            : ""
+        }
 
         <div class="detail-block">
           <h3>需求匹配结论</h3>
@@ -730,6 +1042,51 @@
         .map(([k, v]) => `${k} ${((v / totalBytes) * 100).toFixed(1)}%`)
         .join(" · ");
 
+      const treeHtml = (r.tree_paths || [])
+        .map((path) => {
+          const isDir = path.endsWith("/");
+          if (isDir) {
+            return `<div class="tree-row is-dir"><span>📁 ${escapeHtml(path)}</span></div>`;
+          }
+          const isActive = state.activeFilePreview && state.activeFilePreview.path === path;
+          const isAttached = state.attachedFiles.has(path);
+          return `
+            <div class="tree-row ${isActive ? "is-active-file" : ""}">
+              <button type="button" class="tree-file-btn js-preview-file" data-path="${escapeHtml(path)}">📄 ${escapeHtml(path)}</button>
+              <button type="button" class="btn btn-ghost btn-sm js-attach-file" data-path="${escapeHtml(path)}" style="padding:2px 7px;font-size:11px;">
+                ${isAttached ? "✓ 已附加追问" : "+ 追问参考"}
+              </button>
+            </div>
+          `;
+        })
+        .join("");
+
+      let viewerHtml = "";
+      if (state.activeFilePreview) {
+        const fp = state.activeFilePreview;
+        const isAttached = state.attachedFiles.has(fp.path);
+        viewerHtml = `
+          <div class="source-viewer">
+            <div class="source-viewer-bar">
+              <span class="source-viewer-path">${escapeHtml(fp.path)} ${fp.truncated ? "(已截断)" : ""}</span>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-secondary btn-sm js-attach-file" data-path="${escapeHtml(fp.path)}">
+                  ${isAttached ? "✓ 已附加到 AI 追问" : "+ 附加到 AI 追问"}
+                </button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-jump-to-ask">去 AI 追问</button>
+              </div>
+            </div>
+            ${
+              fp.loading
+                ? `<div style="padding:16px;font-size:12px;color:var(--ink-muted);">正在从 GitHub 拉取源码...</div>`
+                : fp.error
+                  ? `<div style="padding:16px;font-size:12px;color:var(--red);">${escapeHtml(fp.error)}</div>`
+                  : `<pre class="source-viewer-code">${escapeHtml(fp.content)}</pre>`
+            }
+          </div>
+        `;
+      }
+
       body.innerHTML = `
         <div class="detail-block">
           <h3>系统架构模式</h3>
@@ -745,15 +1102,9 @@
         </div>
 
         <div class="detail-block">
-          <h3>关键入口与核心目录</h3>
-          ${
-            arch.entry_points.length
-              ? `<p style="margin-bottom:8px;"><strong>入口文件：</strong>${arch.entry_points.map((e) => `<code>${escapeHtml(e)}</code>`).join(" ")}</p>`
-              : ""
-          }
-          <ul class="detail-list">
-            ${(arch.key_directories || []).map((d) => `<li><code>${escapeHtml(d)}</code></li>`).join("") || "<li>未获取到顶层目录列表</li>"}
-          </ul>
+          <h3>交互式目录树（点击任意文件在线阅读源码，支持附加到 AI 追问）</h3>
+          <div class="file-tree-list">${treeHtml || "<div style='color:var(--ink-muted);'>未获取到目录树</div>"}</div>
+          ${viewerHtml}
         </div>
 
         <div class="detail-block">
@@ -763,12 +1114,186 @@
             ${(arch.tradeoffs || []).map((t) => `<li><strong>取舍：</strong>${escapeHtml(t)}</li>`).join("")}
           </ul>
         </div>
+      `;
+
+      body.querySelectorAll(".js-preview-file").forEach((btn) => {
+        btn.addEventListener("click", () => previewRepoFile(btn.dataset.path));
+      });
+      body.querySelectorAll(".js-attach-file").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const p = btn.dataset.path;
+          if (state.attachedFiles.has(p)) {
+            state.attachedFiles.delete(p);
+          } else {
+            if (state.attachedFiles.size >= 4) {
+              showToast("最多同时附加 4 个源码文件用于追问");
+              return;
+            }
+            state.attachedFiles.add(p);
+          }
+          renderDrawerBody();
+        });
+      });
+      const jumpBtn = $("btn-jump-to-ask");
+      if (jumpBtn) {
+        jumpBtn.addEventListener("click", () => {
+          state.activeDrawerTab = "ask";
+          document.querySelectorAll(".drawer-tab").forEach((t) => {
+            t.classList.toggle("is-active", t.dataset.drawerTab === "ask");
+          });
+          renderDrawerBody();
+        });
+      }
+    } else if (state.activeDrawerTab === "ask") {
+      const attachedArr = Array.from(state.attachedFiles);
+      const attachedHtml = attachedArr.length
+        ? attachedArr
+            .map(
+              (p) =>
+                `<span class="selected-chip">${escapeHtml(p)} <button type="button" class="js-unattach-file" data-path="${escapeHtml(p)}">&times;</button></span>`
+            )
+            .join("")
+        : `<span>未附加特定源码文件（可在「技术栈与源码浏览」中点选最多 4 个代码文件）</span>`;
+
+      const qaHtml = state.qaHistory
+        .map(
+          (qa) => `
+            <div class="ask-answer-card">
+              <div style="font-weight:600;margin-bottom:6px;">Q: ${escapeHtml(qa.question)}</div>
+              ${
+                qa.referenced_files && qa.referenced_files.length
+                  ? `<div style="font-size:11.5px;color:var(--ink-muted);margin-bottom:6px;">已参考源码：${qa.referenced_files.map((f) => `<code>${escapeHtml(f)}</code>`).join(" ")}</div>`
+                  : ""
+              }
+              <div class="markdown-body" style="background:transparent;border:none;padding:0;">${renderCleanMarkdown(qa.answer)}</div>
+            </div>
+          `
+        )
+        .join("");
+
+      const currentTags = new Set(item.user_tags || []);
+      const tagsHtml = DEFAULT_TAGS.map(
+        (tag) =>
+          `<button type="button" class="tag-toggle-chip js-tag-toggle ${currentTags.has(tag) ? "is-on" : ""}" data-tag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`
+      ).join("");
+
+      const historyHtml = state.repoAnalysisHistory
+        .slice(0, 6)
+        .map(
+          (entry) => `
+            <div class="history-entry">
+              <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:4px;">
+                <strong>匹配度 ${entry.analysis.match_score}/100 · ${escapeHtml(entry.analysis.reference_type)}</strong>
+                <span style="color:var(--ink-muted);font-family:var(--font-mono);font-size:11px;">${escapeHtml(entry.created_at.slice(0, 16).replace("T", " "))}</span>
+              </div>
+              <div style="color:var(--ink-secondary);">需求视角：${escapeHtml(entry.requirement)}</div>
+            </div>
+          `
+        )
+        .join("");
+
+      body.innerHTML = `
+        <div class="detail-block">
+          <h3>针对该仓库深度追问（结合 README、目录结构与选中源码）</h3>
+          <div class="ask-box">
+            <div class="attached-files-row">${attachedHtml}</div>
+            <textarea id="drawer-ask-input" rows="2" placeholder="例如：这个项目的核心任务调度是怎么实现的？如果要把它的权限模块抽出来复用，需要依赖哪些文件？"></textarea>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="preset-chip js-ask-preset" data-q="核心业务模块是如何分层的？如果只想借鉴核心流程，应该先看哪几个文件？">先看哪些核心文件？</button>
+                <button type="button" class="preset-chip js-ask-preset" data-q="这个项目二次开发和私有化部署的难点或坑主要在哪里？">二次开发难点</button>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-drawer-ask">发送追问</button>
+            </div>
+          </div>
+          ${qaHtml}
+        </div>
 
         <div class="detail-block">
-          <h3>仓库目录树（前 2 层结构）</h3>
-          <pre class="tree-pre">${escapeHtml((r.tree_paths || []).join("\n") || "未抓取到目录树")}</pre>
+          <h3>个人调研笔记与状态标签</h3>
+          <div class="notes-card">
+            <div class="tag-toggle-row">${tagsHtml}</div>
+            <textarea id="drawer-note-input" rows="3" placeholder="记录你对这个项目的调研结论、准备借鉴的模块或待验证点...">${escapeHtml(item.user_note || "")}</textarea>
+            <div style="display:flex;justify-content:flex-end;">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-save-notes">保存笔记与标签</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="detail-block">
+          <h3>历史多视角评估记录（${state.repoAnalysisHistory.length} 条）</h3>
+          ${historyHtml || "<p>暂无历史记录。</p>"}
         </div>
       `;
+
+      body.querySelectorAll(".js-unattach-file").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.attachedFiles.delete(btn.dataset.path);
+          renderDrawerBody();
+        });
+      });
+
+      body.querySelectorAll(".js-ask-preset").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          $("drawer-ask-input").value = btn.dataset.q;
+          $("drawer-ask-input").focus();
+        });
+      });
+
+      $("btn-drawer-ask").addEventListener("click", async () => {
+        const q = $("drawer-ask-input").value.trim();
+        if (q.length < 2) return;
+        const askBtn = $("btn-drawer-ask");
+        askBtn.disabled = true;
+        askBtn.textContent = "思考中...";
+        try {
+          const resp = await fetch(`/api/repos/${encodeRepoPath(item.repo.full_name)}/ask`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              question: q,
+              file_paths: Array.from(state.attachedFiles),
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "追问失败");
+          state.qaHistory.unshift(data);
+          renderDrawerBody();
+          if (data.fallback_reason) showToast(data.fallback_reason);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          const b = $("btn-drawer-ask");
+          if (b) {
+            b.disabled = false;
+            b.textContent = "发送追问";
+          }
+        }
+      });
+
+      body.querySelectorAll(".js-tag-toggle").forEach((btn) => {
+        btn.addEventListener("click", () => btn.classList.toggle("is-on"));
+      });
+
+      $("btn-save-notes").addEventListener("click", async () => {
+        const noteText = $("drawer-note-input").value.trim();
+        const selectedTags = Array.from(body.querySelectorAll(".js-tag-toggle.is-on")).map((b) => b.dataset.tag);
+        const resp = await fetch(`/api/repos/${encodeRepoPath(item.repo.full_name)}/notes`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ user_note: noteText, user_tags: selectedTags }),
+        });
+        if (!resp.ok) {
+          showToast("保存笔记失败");
+          return;
+        }
+        item.user_note = noteText;
+        item.user_tags = selectedTags;
+        syncItemAcrossState(item);
+        renderDiscoverResults();
+        if (state.view === "library") loadLibrary();
+        showToast("调研笔记与标签已保存");
+      });
     } else if (state.activeDrawerTab === "health") {
       const sub = h.sub_scores;
       const bars = [
@@ -825,10 +1350,23 @@
     } else {
       body.innerHTML = `
         <div class="detail-block">
-          <h3>README 原文摘要（已截断前 12,000 字符）</h3>
-          <pre class="readme-pre">${escapeHtml(r.readme_excerpt || "该仓库未提供 README 或抓取为空。")}</pre>
+          <div class="readme-toolbar">
+            <h3 style="margin:0;">README 摘要（已自动清洗徽章噪音）</h3>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-toggle-readme-mode">
+              ${state.readmeRawMode ? "切换排版视图" : "查看原始 Markdown"}
+            </button>
+          </div>
+          ${
+            state.readmeRawMode
+              ? `<pre class="readme-pre">${escapeHtml(r.readme_excerpt || "该仓库未提供 README 或抓取为空。")}</pre>`
+              : `<div class="markdown-body">${renderCleanMarkdown(r.readme_excerpt)}</div>`
+          }
         </div>
       `;
+      $("btn-toggle-readme-mode").addEventListener("click", () => {
+        state.readmeRawMode = !state.readmeRawMode;
+        renderDrawerBody();
+      });
     }
   }
 
@@ -919,7 +1457,7 @@
       state.currentComparison = data;
       renderComparisonReport(data);
       loadPastComparisons();
-      showToast("横向对比矩阵已生成");
+      showToast(data.fallback_reason || "横向对比矩阵已生成");
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -955,9 +1493,14 @@
       .join("");
 
     container.innerHTML = `
+      ${
+        report.fallback_reason
+          ? `<div class="notice-banner" style="max-width:none;margin-bottom:14px;">${escapeHtml(report.fallback_reason)}</div>`
+          : ""
+      }
       <div class="recommendation-box">
         <h3>综合选型与借鉴建议（${report.analysis_mode === "llm" ? "LLM 深度综合" : "结构化对比"}）</h3>
-        <p>${formatEmphasis(report.recommendation)}</p>
+        <p>${formatInlineMarkdown(report.recommendation)}</p>
       </div>
 
       <div class="best-for-grid">${bestForHtml}</div>
@@ -1031,8 +1574,8 @@
     downloadTextFile(`comparison_${state.currentComparison.id}.md`, text);
   }
 
-  function downloadTextFile(filename, content) {
-    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+  function downloadTextFile(filename, content, mime = "text/markdown;charset=utf-8") {
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -1075,12 +1618,18 @@
     });
 
     $("discover-form").addEventListener("submit", handleDiscoverSubmit);
+    $("btn-stop-discover").addEventListener("click", stopDiscoverStream);
     $("direct-form").addEventListener("submit", handleDirectSubmit);
     $("results-sort-select").addEventListener("change", renderDiscoverResults);
+
+    $("btn-export-batch-md").addEventListener("click", () => exportBatch("markdown"));
+    $("btn-export-batch-csv").addEventListener("click", () => exportBatch("csv"));
+    $("btn-export-batch-json").addEventListener("click", () => exportBatch("json"));
 
     // Library filters
     $("library-search").addEventListener("input", () => loadLibrary());
     $("library-lang-filter").addEventListener("change", () => loadLibrary());
+    $("library-tag-filter").addEventListener("change", () => loadLibrary());
     $("library-bookmarked-only").addEventListener("change", () => loadLibrary());
     $("btn-refresh-library").addEventListener("click", () => loadLibrary());
 
@@ -1123,6 +1672,7 @@
       const name = state.activeDrawerRepo.repo.full_name;
       toggleCompareSelection(name, !state.selectedCompare.has(name));
     });
+    $("drawer-btn-refresh").addEventListener("click", refreshActiveRepo);
     $("drawer-btn-export").addEventListener("click", () => {
       if (!state.activeDrawerRepo) return;
       const fullName = state.activeDrawerRepo.repo.full_name;
@@ -1136,6 +1686,7 @@
     $("settings-backdrop").addEventListener("click", (e) => {
       if (e.target === $("settings-backdrop")) closeSettingsModal();
     });
+    $("settings-test-btn").addEventListener("click", testSettingsConnection);
     $("settings-form").addEventListener("submit", saveSettings);
 
     document.addEventListener("keydown", (e) => {

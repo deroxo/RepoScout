@@ -1315,6 +1315,9 @@ input[type="number"]:focus {
 
 .modal {
   width: min(560px, 100%);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
   background: var(--bg-surface);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-lg);
@@ -1322,6 +1325,7 @@ input[type="number"]:focus {
 }
 
 .modal-header {
+  flex-shrink: 0;
   padding: 18px 22px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
@@ -1346,6 +1350,7 @@ input[type="number"]:focus {
   display: flex;
   flex-direction: column;
   gap: 14px;
+  overflow-y: auto;
 }
 
 .form-field {
@@ -1432,4 +1437,298 @@ input[type="number"]:focus {
   .hero-block h1 {
     font-size: 22px;
   }
+}
+
+/* --- v0.2 Upgrades: Filters, Notices, Interactive Tree, Source Viewer, Q&A, Notes, Rendered README --- */
+.composer-submit-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.progress-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.notice-banner {
+  max-width: 960px;
+  margin: 0 auto 18px;
+  padding: 11px 15px;
+  border-radius: var(--radius-md);
+  background: var(--amber-bg);
+  border: 1px solid #fde68a;
+  color: var(--amber);
+  font-size: 13px;
+}
+
+.section-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.badge-user-tag {
+  background: #e0f2fe;
+  color: #0369a1;
+}
+
+/* Interactive file tree & inline source preview */
+.file-tree-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: #faf9f6;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px;
+  max-height: 260px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.tree-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 5px;
+}
+
+.tree-row.is-dir {
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+
+.tree-file-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tree-file-btn:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.tree-row.is-active-file {
+  background: var(--accent-soft);
+}
+
+.source-viewer {
+  margin-top: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: #ffffff;
+}
+
+.source-viewer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 14px;
+  background: #faf9f6;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.source-viewer-path {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.source-viewer-code {
+  margin: 0;
+  padding: 14px 16px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  max-height: 340px;
+  overflow: auto;
+  white-space: pre;
+  background: #fcfcfb;
+}
+
+/* AI Q&A & Notes Tab */
+.ask-box {
+  background: #faf9f6;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.attached-files-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.ask-answer-card {
+  margin-top: 12px;
+  background: #ffffff;
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.notes-card {
+  background: #faf9f6;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tag-toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tag-toggle-chip {
+  border: 1px solid var(--border-strong);
+  background: #ffffff;
+  color: var(--ink-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.tag-toggle-chip.is-on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+.history-entry {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: #ffffff;
+  margin-bottom: 8px;
+  font-size: 12.5px;
+}
+
+/* Rendered README Markdown */
+.readme-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.markdown-body {
+  background: #faf9f6;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 18px 20px;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--ink-primary);
+  overflow-wrap: break-word;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4 {
+  margin: 16px 0 8px;
+  line-height: 1.35;
+}
+
+.markdown-body h1:first-child,
+.markdown-body h2:first-child {
+  margin-top: 0;
+}
+
+.markdown-body h1 { font-size: 18px; }
+.markdown-body h2 { font-size: 15.5px; border-bottom: 1px solid var(--border-subtle); padding-bottom: 4px; }
+.markdown-body h3 { font-size: 14px; }
+
+.markdown-body p {
+  margin: 0 0 10px;
+  color: var(--ink-secondary);
+}
+
+.markdown-body ul {
+  margin: 0 0 10px;
+  padding-left: 20px;
+  color: var(--ink-secondary);
+}
+
+.markdown-body pre {
+  background: #181a1f;
+  color: #f3f4f6;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  margin: 8px 0 12px;
+}
+
+.markdown-body pre code {
+  background: transparent;
+  color: inherit;
+  padding: 0;
+}
+
+.markdown-body blockquote {
+  margin: 8px 0 12px;
+  padding: 6px 12px;
+  border-left: 3px solid var(--border-strong);
+  color: var(--ink-secondary);
+  background: #ffffff;
+}
+
+/* Connection Test Result Box */
+.test-result-box {
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+}
+
+.test-line-ok {
+  color: var(--green);
+}
+
+.test-line-err {
+  color: var(--red);
+}
+
+.test-line-info {
+  color: var(--ink-secondary);
 }

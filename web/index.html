@@ -44,7 +44,7 @@
       <div class="hero-block">
         <h1>从业务需求出发，定位可复用、可参考的开源项目</h1>
         <p class="hero-desc">
-          自动将自然语言需求拆解为 GitHub 检索策略，并发抓取 README、目录结构、依赖清单与活跃度信号，输出匹配度评估、可借鉴模块清单与架构分析。
+          自动将自然语言需求拆解为 GitHub 检索策略，省流抓取 README、目录结构、依赖清单与活跃度信号，支持按需阅读核心源码与 AI 追问。
         </p>
 
         <div class="composer-card">
@@ -94,6 +94,16 @@
                 </label>
 
                 <label class="field-inline">
+                  <span>活跃时间</span>
+                  <select id="filter-updated-days">
+                    <option value="">不限</option>
+                    <option value="90">近 90 天</option>
+                    <option value="365" selected>近 1 年</option>
+                    <option value="730">近 2 年</option>
+                  </select>
+                </label>
+
+                <label class="field-inline">
                   <span>分析数量</span>
                   <select id="filter-limit">
                     <option value="4">4 个</option>
@@ -113,9 +123,15 @@
                 </label>
               </div>
 
-              <button type="submit" class="btn btn-primary" id="btn-start-discover">
-                开始爬取与分析
-              </button>
+              <div class="composer-submit-row">
+                <label class="checkbox-inline" title="自动排除 awesome-list、面试题合集和纯 Markdown 教程类非代码工程">
+                  <input type="checkbox" id="filter-exclude-awesome" checked />
+                  <span>过滤榜单/教程仓库</span>
+                </label>
+                <button type="submit" class="btn btn-primary" id="btn-start-discover">
+                  开始爬取与分析
+                </button>
+              </div>
             </div>
           </form>
 
@@ -161,7 +177,10 @@
             <span class="spinner" id="progress-spinner"></span>
             <span id="progress-message">准备中...</span>
           </div>
-          <span class="progress-counter" id="progress-counter"></span>
+          <div class="progress-right">
+            <span class="progress-counter" id="progress-counter"></span>
+            <button type="button" class="btn btn-secondary btn-sm is-hidden" id="btn-stop-discover">停止</button>
+          </div>
         </div>
         <div class="progress-track">
           <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
@@ -172,7 +191,8 @@
         </div>
       </div>
 
-      <!-- Error / Warning Banner -->
+      <!-- Fallback Notice & Error Banner -->
+      <div class="notice-banner is-hidden" id="fallback-banner" role="status"></div>
       <div class="alert-banner is-hidden" id="error-banner" role="alert"></div>
 
       <!-- Results Header & Grid -->
@@ -183,6 +203,9 @@
             <p class="section-sub" id="results-subtitle"></p>
           </div>
           <div class="section-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-export-batch-md">导出汇总 MD</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-export-batch-csv">导出 CSV</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-export-batch-json">导出 JSON</button>
             <select id="results-sort-select" class="select-sm" aria-label="结果排序">
               <option value="match">按需求匹配度排序</option>
               <option value="health">按健康度评分排序</option>
@@ -199,12 +222,12 @@
       <div class="section-header">
         <div>
           <h1>本地开源项目分析库</h1>
-          <p class="section-sub">所有爬取分析过的项目均持久化在本地 SQLite 中，支持快速检索、收藏沉淀与随时发起横向对比。</p>
+          <p class="section-sub">基于 SQLite FTS5 全文检索持久化存储，支持按关键词、语言、调研标签筛选并随时发起对比。</p>
         </div>
       </div>
 
       <div class="toolbar">
-        <input type="search" id="library-search" class="text-input toolbar-search" placeholder="搜索仓库名、功能特性、技术栈或历史需求..." />
+        <input type="search" id="library-search" class="text-input toolbar-search" placeholder="支持多词全文检索：仓库名、功能特性、技术栈、笔记或历史需求..." />
         <select id="library-lang-filter" class="select-sm">
           <option value="">全部语言</option>
           <option value="Python">Python</option>
@@ -213,6 +236,13 @@
           <option value="Go">Go</option>
           <option value="Rust">Rust</option>
           <option value="Java">Java</option>
+        </select>
+        <select id="library-tag-filter" class="select-sm">
+          <option value="">全部标签</option>
+          <option value="待验证">待验证</option>
+          <option value="核心复用">核心复用</option>
+          <option value="架构参考">架构参考</option>
+          <option value="已选用">已选用</option>
         </select>
         <label class="checkbox-inline">
           <input type="checkbox" id="library-bookmarked-only" />
@@ -223,7 +253,7 @@
 
       <div class="repo-grid" id="library-grid"></div>
       <div class="empty-state is-hidden" id="library-empty">
-        <h3>项目库暂无记录</h3>
+        <h3>项目库暂无匹配记录</h3>
         <p>前往「需求探索」输入你的业务需求，或直接贴入 GitHub 仓库链接开始分析。</p>
       </div>
     </section>
@@ -297,8 +327,9 @@
           <p id="drawer-subtitle" class="drawer-subtitle"></p>
         </div>
         <div class="drawer-header-actions">
-          <button class="btn btn-secondary btn-sm" id="drawer-btn-bookmark">收藏</button>
+          <button class="btn btn-secondary btn-sm" id="drawer-btn-bookmark">☆ 收藏</button>
           <button class="btn btn-secondary btn-sm" id="drawer-btn-compare">加入对比</button>
+          <button class="btn btn-secondary btn-sm" id="drawer-btn-refresh" title="强制重新爬取该仓库最新信息并重新评估">重新爬取</button>
           <button class="btn btn-secondary btn-sm" id="drawer-btn-export">导出 MD</button>
           <a class="btn btn-secondary btn-sm" id="drawer-link-github" href="#" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
           <button class="icon-close" id="drawer-close" aria-label="关闭详情">&times;</button>
@@ -307,7 +338,8 @@
 
       <div class="drawer-tabs" role="tablist">
         <button class="drawer-tab is-active" data-drawer-tab="overview">功能与可复用模块</button>
-        <button class="drawer-tab" data-drawer-tab="architecture">技术栈与架构</button>
+        <button class="drawer-tab" data-drawer-tab="architecture">技术栈与源码浏览</button>
+        <button class="drawer-tab" data-drawer-tab="ask">AI 追问 & 笔记</button>
         <button class="drawer-tab" data-drawer-tab="health">健康度评估</button>
         <button class="drawer-tab" data-drawer-tab="readme">README 摘要</button>
       </div>
@@ -322,7 +354,7 @@
       <div class="modal-header">
         <div>
           <h2 id="settings-title">爬虫与 LLM 分析引擎配置</h2>
-          <p class="modal-sub">配置保存在本地 SQLite 中。未配置 LLM 时自动使用内置本地规则引擎；配置后开启深度业务拆解与架构洞察。</p>
+          <p class="modal-sub">配置保存在本地 SQLite 中。未配置 LLM 时自动使用内置本地规则引擎；配置后开启深度业务拆解、源码追问与架构洞察。</p>
         </div>
         <button class="icon-close" id="settings-close" aria-label="关闭设置">&times;</button>
       </div>
@@ -367,7 +399,10 @@
           <input type="text" id="cfg-llm-model" class="text-input" placeholder="gpt-4o-mini / deepseek-chat / qwen-plus" />
         </div>
 
+        <div class="test-result-box is-hidden" id="settings-test-result"></div>
+
         <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="settings-test-btn" style="margin-right:auto;">测试连接</button>
           <button type="button" class="btn btn-secondary" id="settings-cancel">取消</button>
           <button type="submit" class="btn btn-primary" id="settings-save">保存配置</button>
         </div>

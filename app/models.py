@@ -21,6 +21,21 @@ class PublicRuntimeConfig(BaseModel):
     analysis_mode: Literal["llm", "heuristic"]
 
 
+class ConnectionTestRequest(BaseModel):
+    github_token: str | None = None
+    llm_api_base: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = None
+
+
+class ConnectionTestResponse(BaseModel):
+    github_ok: bool
+    github_message: str
+    github_rate_limit: dict[str, Any] = Field(default_factory=dict)
+    llm_ok: bool | None = None
+    llm_message: str = ""
+
+
 class SearchRequest(BaseModel):
     requirement: str = Field(..., min_length=2, max_length=2000, description="Natural language requirement or scenario")
     language: str | None = Field(default=None, description="Optional primary programming language filter")
@@ -28,13 +43,20 @@ class SearchRequest(BaseModel):
     limit: int = Field(default=8, ge=1, le=20)
     sort_by: Literal["best-match", "stars", "updated"] = "best-match"
     include_archived: bool = False
+    exclude_awesome: bool = True
+    updated_within_days: int | None = Field(default=None, ge=7, le=3650)
     use_cache: bool = True
+    cache_ttl_hours: int = Field(default=24, ge=0, le=720)
 
 
 class DirectAnalyzeRequest(BaseModel):
     repos: list[str] = Field(..., min_length=1, max_length=10, description="GitHub repo URLs or owner/repo strings")
     requirement: str = Field(default="全面评估该开源项目的核心功能、可复用业务模块与架构设计", min_length=2, max_length=2000)
     force_refresh: bool = False
+
+
+class RefreshRepoRequest(BaseModel):
+    requirement: str = Field(default="", max_length=2000)
 
 
 class CompareRequest(BaseModel):
@@ -87,6 +109,7 @@ class RepoAnalysis(BaseModel):
     reusable_modules: list[ReusableModule] = Field(default_factory=list)
     architecture: ArchitectureSummary
     adoption_risks: list[str] = Field(default_factory=list)
+    fallback_reason: str = ""
 
 
 class RepoMetadata(BaseModel):
@@ -128,6 +151,38 @@ class AnalyzedRepo(BaseModel):
     requirement: str = ""
     analyzed_at: str = ""
     bookmarked: bool = False
+    user_note: str = ""
+    user_tags: list[str] = Field(default_factory=list)
+
+
+class AnalysisHistoryItem(BaseModel):
+    id: str
+    full_name: str
+    requirement: str
+    analysis: RepoAnalysis
+    created_at: str
+
+
+class FileContentResponse(BaseModel):
+    full_name: str
+    path: str
+    content: str
+    truncated: bool = False
+    source: str = "raw"
+
+
+class RepoAskRequest(BaseModel):
+    question: str = Field(..., min_length=2, max_length=2000)
+    file_paths: list[str] = Field(default_factory=list, max_length=4)
+
+
+class RepoAskResponse(BaseModel):
+    full_name: str
+    question: str
+    answer: str
+    referenced_files: list[str] = Field(default_factory=list)
+    analysis_mode: Literal["llm", "heuristic"]
+    fallback_reason: str = ""
 
 
 class SearchSessionSummary(BaseModel):
@@ -154,6 +209,7 @@ class ComparisonReport(BaseModel):
     matrix: list[ComparisonRow] = Field(default_factory=list)
     repos: list[AnalyzedRepo] = Field(default_factory=list)
     analysis_mode: Literal["llm", "heuristic"]
+    fallback_reason: str = ""
     created_at: str
 
 
@@ -162,7 +218,8 @@ class BookmarkToggleRequest(BaseModel):
 
 
 class NoteUpdateRequest(BaseModel):
-    note: str = Field(default="", max_length=4000)
+    user_note: str = Field(default="", max_length=4000)
+    user_tags: list[str] = Field(default_factory=list, max_length=12)
 
 
 class GenericStatus(BaseModel):

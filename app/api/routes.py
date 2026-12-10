@@ -2,26 +2,41 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import PlainTextResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from app.database import db, utc_now_iso
+from app.database import db, is_cache_fresh, utc_now_iso
 from app.models import (
+    AnalysisHistoryItem,
     AnalyzedRepo,
     BookmarkToggleRequest,
     CompareRequest,
     ComparisonReport,
+    ConnectionTestRequest,
+    ConnectionTestResponse,
     DirectAnalyzeRequest,
+    FileContentResponse,
+    NoteUpdateRequest,
     PublicRuntimeConfig,
+    RefreshRepoRequest,
+    RepoAskRequest,
+    RepoAskResponse,
+    RuntimeConfig,
     SearchRequest,
     SearchSessionSummary,
 )
-from app.services.analyzer import analyze_repository
+from app.services.analyzer import (
+    analyze_repository,
+    answer_repo_question,
+    test_llm_connection,
+)
 from app.services.comparator import (
     generate_comparison,
+    render_batch_csv,
+    render_batch_markdown,
     render_comparison_markdown,
     render_repo_markdown,
 )
@@ -41,6 +56,12 @@ class UpdateSettingsRequest(BaseModel):
     llm_api_base: str | None = None
     llm_api_key: str | None = None
     llm_model: str | None = None
+
+
+class BatchExportRequest(BaseModel):
+    requirement: str = ""
+    format: Literal["markdown", "csv", "json"] = "markdown"
+    items: list[AnalyzedRepo] = Field(..., min_length=1)
 
 
 def _sse_event(event: str, payload: dict) -> str:
@@ -78,13 +99,46 @@ async def update_settings(body: UpdateSettingsRequest) -> PublicRuntimeConfig:
     )
 
 
+@router.post("/settings/test", response_model=ConnectionTestResponse)
+async def test_settings_connection(body: ConnectionTestRequest) -> ConnectionTestResponse:
+    saved = await db.get_runtime_config()
+
+    gh_token = saved.github_token
+    if body.github_token is not None and body.github_token.strip():
+        gh_token = "" if body.github_token.strip().lower() == "clear" else body.github_token.strip()
+
+    llm_key = saved.llm_api_key
+    if body.llm_api_key is not None and body.llm_api_key.strip():
+        llm_key = "" if body.llm_api_key.strip().lower() == "clear" else body.llm_api_key.strip()
+
+    effective = RuntimeConfig(
+        github_token=gh_token,
+        llm_api_base=(body.llm_api_base or saved.llm_api_base).strip(),
+        llm_api_key=llm_key,
+        llm_model=(body.llm_model or saved.llm_model).strip(),
+    )
+
+    crawler = GitHubCrawler(token=effective.github_token)
+    (gh_ok, gh_msg, gh_rl), (llm_ok, llm_msg) = await asyncio.gather(
+        crawler.verify_token(),
+        test_llm_connection(effective),
+    )
+
+    return ConnectionTestResponse(
+        github_ok=gh_ok,
+        github_message=gh_msg,
+        github_rate_limit=gh_rl,
+        llm_ok=llm_ok,
+        llm_message=llm_msg,
+    )
+
+
 @router.post("/discover/stream")
 async def discover_repositories_stream(body: SearchRequest) -> StreamingResponse:
     async def event_generator() -> AsyncGenerator[str, None]:
         try:
             cfg = await db.get_runtime_config()
             mode = "llm" if (cfg.llm_api_key.strip() and cfg.llm_api_base.strip()) else "heuristic"
-            crawler = GitHubCrawler(token=cfg.github_token)
 
             yield _sse_event(
                 "stage",
@@ -95,11 +149,14 @@ async def discover_repositories_stream(body: SearchRequest) -> StreamingResponse
                 },
             )
 
-            planned_queries = await plan_github_queries(
+            planned_queries, plan_fallback = await plan_github_queries(
                 body.requirement,
                 cfg,
                 language=body.language,
             )
+            if plan_fallback:
+                yield _sse_event("fallback_warning", {"message": plan_fallback})
+
             yield _sse_event(
                 "queries",
                 {
@@ -108,90 +165,97 @@ async def discover_repositories_stream(body: SearchRequest) -> StreamingResponse
                 },
             )
 
-            candidates = await crawler.search_repositories(
-                planned_queries,
-                language=body.language,
-                min_stars=body.min_stars,
-                limit=body.limit,
-                sort_by=body.sort_by,
-                include_archived=body.include_archived,
-            )
-
-            if not candidates:
-                yield _sse_event(
-                    "done",
-                    {
-                        "session_id": "",
-                        "planned_queries": planned_queries,
-                        "total": 0,
-                        "message": "未检索到满足条件的仓库，建议调低最低 Star 数或简化需求描述重试。",
-                    },
+            async with GitHubCrawler(token=cfg.github_token) as crawler:
+                candidates = await crawler.search_repositories(
+                    planned_queries,
+                    language=body.language,
+                    min_stars=body.min_stars,
+                    limit=body.limit,
+                    sort_by=body.sort_by,
+                    include_archived=body.include_archived,
+                    exclude_awesome=body.exclude_awesome,
+                    updated_within_days=body.updated_within_days,
                 )
-                return
 
-            yield _sse_event(
-                "stage",
-                {
-                    "step": "crawling",
-                    "total": len(candidates),
-                    "message": f"召回 {len(candidates)} 个候选开源项目，正在并发爬取 README、目录树、依赖与健康度指标...",
-                },
-            )
-
-            semaphore = asyncio.Semaphore(3)
-            analyzed_results: list[AnalyzedRepo] = []
-
-            async def _process_one(idx: int, raw_item: dict) -> AnalyzedRepo:
-                full_name = raw_item["full_name"]
-                async with semaphore:
-                    cached = await db.get_cached_repo(full_name) if body.use_cache else None
-                    if cached and cached[0].crawled_at:
-                        repo_meta, health_report = cached[0], cached[1]
-                    else:
-                        repo_meta = await crawler.fetch_repository_details(full_name, base_item=raw_item)
-                        health_report = evaluate_health(repo_meta)
-
-                    analysis = await analyze_repository(
-                        repo_meta,
-                        health_report,
-                        body.requirement,
-                        cfg,
-                    )
-                    saved = await db.upsert_repository(
-                        repo_meta,
-                        health_report,
-                        analysis=analysis,
-                        requirement=body.requirement,
-                    )
-                    assert saved is not None
-                    return saved
-
-            tasks = [asyncio.create_task(_process_one(i, item)) for i, item in enumerate(candidates)]
-            completed = 0
-            for coro in asyncio.as_completed(tasks):
-                try:
-                    result = await coro
-                    completed += 1
-                    analyzed_results.append(result)
+                if not candidates:
                     yield _sse_event(
-                        "repo_result",
+                        "done",
                         {
-                            "completed": completed,
-                            "total": len(candidates),
-                            "item": result.model_dump(),
+                            "session_id": "",
+                            "planned_queries": planned_queries,
+                            "total": 0,
+                            "message": "未检索到满足条件的工程项目，建议调低最低 Star 数、放宽活跃时间或取消过滤榜单重试。",
                         },
                     )
-                except GitHubRateLimitError as exc:
-                    for pending in tasks:
-                        pending.cancel()
-                    yield _sse_event("error", {"message": str(exc)})
                     return
-                except Exception as exc:
-                    completed += 1
-                    yield _sse_event(
-                        "warning",
-                        {"completed": completed, "total": len(candidates), "message": f"单个仓库解析跳过：{exc}"},
-                    )
+
+                yield _sse_event(
+                    "stage",
+                    {
+                        "step": "crawling",
+                        "total": len(candidates),
+                        "message": f"召回 {len(candidates)} 个候选工程项目，正在并发爬取 README、目录树、依赖与健康度指标...",
+                    },
+                )
+
+                semaphore = asyncio.Semaphore(3)
+                analyzed_results: list[AnalyzedRepo] = []
+                notified_fallback = False
+
+                async def _process_one(raw_item: dict) -> AnalyzedRepo:
+                    full_name = raw_item["full_name"]
+                    async with semaphore:
+                        cached = await db.get_cached_repo(full_name) if body.use_cache else None
+                        if cached and is_cache_fresh(cached[0].crawled_at, body.cache_ttl_hours):
+                            repo_meta, health_report = cached[0], cached[1]
+                        else:
+                            repo_meta = await crawler.fetch_repository_details(full_name, base_item=raw_item)
+                            health_report = evaluate_health(repo_meta)
+
+                        analysis = await analyze_repository(
+                            repo_meta,
+                            health_report,
+                            body.requirement,
+                            cfg,
+                        )
+                        saved = await db.upsert_repository(
+                            repo_meta,
+                            health_report,
+                            analysis=analysis,
+                            requirement=body.requirement,
+                        )
+                        assert saved is not None
+                        return saved
+
+                tasks = [asyncio.create_task(_process_one(item)) for item in candidates]
+                completed = 0
+                for coro in asyncio.as_completed(tasks):
+                    try:
+                        result = await coro
+                        completed += 1
+                        analyzed_results.append(result)
+                        if result.analysis.fallback_reason and not notified_fallback:
+                            notified_fallback = True
+                            yield _sse_event("fallback_warning", {"message": result.analysis.fallback_reason})
+                        yield _sse_event(
+                            "repo_result",
+                            {
+                                "completed": completed,
+                                "total": len(candidates),
+                                "item": result.model_dump(),
+                            },
+                        )
+                    except GitHubRateLimitError as exc:
+                        for pending in tasks:
+                            pending.cancel()
+                        yield _sse_event("error", {"message": str(exc)})
+                        return
+                    except Exception as exc:
+                        completed += 1
+                        yield _sse_event(
+                            "warning",
+                            {"completed": completed, "total": len(candidates), "message": f"单个仓库解析跳过：{exc}"},
+                        )
 
             analyzed_results.sort(
                 key=lambda r: (r.analysis.match_score, r.health.total_score, r.repo.stars),
@@ -251,31 +315,31 @@ async def analyze_direct_repos(body: DirectAnalyzeRequest) -> list[AnalyzedRepo]
         )
 
     cfg = await db.get_runtime_config()
-    crawler = GitHubCrawler(token=cfg.github_token)
     results: list[AnalyzedRepo] = []
 
-    for full_name in normalized:
-        try:
-            cached = None if body.force_refresh else await db.get_cached_repo(full_name)
-            if cached:
-                repo_meta, health_report = cached[0], cached[1]
-            else:
-                repo_meta = await crawler.fetch_repository_details(full_name)
-                health_report = evaluate_health(repo_meta)
+    async with GitHubCrawler(token=cfg.github_token) as crawler:
+        for full_name in normalized:
+            try:
+                cached = None if body.force_refresh else await db.get_cached_repo(full_name)
+                if cached and is_cache_fresh(cached[0].crawled_at, 24):
+                    repo_meta, health_report = cached[0], cached[1]
+                else:
+                    repo_meta = await crawler.fetch_repository_details(full_name)
+                    health_report = evaluate_health(repo_meta)
 
-            analysis = await analyze_repository(repo_meta, health_report, body.requirement, cfg)
-            saved = await db.upsert_repository(
-                repo_meta,
-                health_report,
-                analysis=analysis,
-                requirement=body.requirement,
-            )
-            if saved:
-                results.append(saved)
-        except GitHubRateLimitError as exc:
-            raise HTTPException(status_code=429, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+                analysis = await analyze_repository(repo_meta, health_report, body.requirement, cfg)
+                saved = await db.upsert_repository(
+                    repo_meta,
+                    health_report,
+                    analysis=analysis,
+                    requirement=body.requirement,
+                )
+                if saved:
+                    results.append(saved)
+            except GitHubRateLimitError as exc:
+                raise HTTPException(status_code=429, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     results.sort(key=lambda r: (r.analysis.match_score, r.health.total_score), reverse=True)
     return results
@@ -294,17 +358,43 @@ async def get_session(session_id: str) -> dict:
     return session
 
 
+@router.post("/export/batch")
+async def export_batch_results(body: BatchExportRequest) -> PlainTextResponse:
+    if body.format == "csv":
+        content = render_batch_csv(body.items)
+        return PlainTextResponse(
+            content="\ufeff" + content,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="reposcout_results.csv"'},
+        )
+    if body.format == "json":
+        content = json.dumps([it.model_dump() for it in body.items], ensure_ascii=False, indent=2)
+        return PlainTextResponse(
+            content=content,
+            media_type="application/json; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="reposcout_results.json"'},
+        )
+    content = render_batch_markdown(body.requirement, body.items)
+    return PlainTextResponse(
+        content=content,
+        media_type="text/markdown; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="reposcout_summary.md"'},
+    )
+
+
 @router.get("/repos", response_model=list[AnalyzedRepo])
 async def list_repos(
     bookmarked_only: bool = False,
     q: str = "",
     language: str = "",
+    tag: str = "",
     limit: int = Query(default=100, ge=1, le=200),
 ) -> list[AnalyzedRepo]:
     return await db.list_repositories(
         bookmarked_only=bookmarked_only,
         query=q,
         language=language,
+        tag=tag,
         limit=limit,
     )
 
@@ -315,7 +405,7 @@ async def get_repo(owner: str, repo: str) -> AnalyzedRepo:
     cached = await db.get_cached_repo(full_name)
     if not cached or not cached[2]:
         raise HTTPException(status_code=404, detail="项目尚未在本地分析库中")
-    meta, health, analysis, bookmarked, req = cached
+    meta, health, analysis, bookmarked, req, user_note, user_tags = cached
     return AnalyzedRepo(
         repo=meta,
         health=health,
@@ -323,7 +413,99 @@ async def get_repo(owner: str, repo: str) -> AnalyzedRepo:
         requirement=req,
         analyzed_at=meta.crawled_at or utc_now_iso(),
         bookmarked=bookmarked,
+        user_note=user_note,
+        user_tags=user_tags,
     )
+
+
+@router.post("/repos/{owner}/{repo}/refresh", response_model=AnalyzedRepo)
+async def refresh_repo(owner: str, repo: str, body: RefreshRepoRequest) -> AnalyzedRepo:
+    full_name = f"{owner}/{repo}"
+    cached = await db.get_cached_repo(full_name)
+    req = body.requirement.strip() or (cached[4] if cached else "全面评估该开源项目的核心功能与架构")
+    cfg = await db.get_runtime_config()
+
+    try:
+        async with GitHubCrawler(token=cfg.github_token) as crawler:
+            meta = await crawler.fetch_repository_details(full_name)
+    except GitHubRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    health = evaluate_health(meta)
+    analysis = await analyze_repository(meta, health, req, cfg)
+    saved = await db.upsert_repository(meta, health, analysis=analysis, requirement=req)
+    assert saved is not None
+    return saved
+
+
+@router.get("/repos/{owner}/{repo}/file", response_model=FileContentResponse)
+async def get_repo_file(
+    owner: str,
+    repo: str,
+    path: str = Query(..., min_length=1, max_length=500),
+) -> FileContentResponse:
+    full_name = f"{owner}/{repo}"
+    cached = await db.get_cached_repo(full_name)
+    branch = cached[0].default_branch if cached else "main"
+    cfg = await db.get_runtime_config()
+
+    try:
+        async with GitHubCrawler(token=cfg.github_token) as crawler:
+            content, truncated, source = await crawler.fetch_file_content(full_name, branch, path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except GitHubRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"拉取文件内容失败：{exc}") from exc
+
+    return FileContentResponse(
+        full_name=full_name,
+        path=path,
+        content=content,
+        truncated=truncated,
+        source=source,
+    )
+
+
+@router.post("/repos/{owner}/{repo}/ask", response_model=RepoAskResponse)
+async def ask_repo_question(owner: str, repo: str, body: RepoAskRequest) -> RepoAskResponse:
+    item = await get_repo(owner, repo)
+    cfg = await db.get_runtime_config()
+
+    file_snippets: dict[str, str] = {}
+    if body.file_paths:
+        async with GitHubCrawler(token=cfg.github_token) as crawler:
+            for fpath in body.file_paths[:4]:
+                try:
+                    content, _, _ = await crawler.fetch_file_content(
+                        item.repo.full_name,
+                        item.repo.default_branch,
+                        fpath,
+                        max_chars=8000,
+                    )
+                    if content:
+                        file_snippets[fpath] = content
+                except Exception:
+                    continue
+
+    return await answer_repo_question(
+        item.repo,
+        item.health,
+        item.analysis,
+        body.question,
+        file_snippets,
+        cfg,
+    )
+
+
+@router.get("/repos/{owner}/{repo}/history", response_model=list[AnalysisHistoryItem])
+async def get_repo_history(owner: str, repo: str) -> list[AnalysisHistoryItem]:
+    return await db.list_repo_history(f"{owner}/{repo}")
 
 
 @router.get("/repos/{owner}/{repo}/markdown")
@@ -346,6 +528,18 @@ async def toggle_bookmark(owner: str, repo: str, body: BookmarkToggleRequest) ->
     return {"ok": True, "full_name": f"{owner}/{repo}", "bookmarked": body.bookmarked}
 
 
+@router.patch("/repos/{owner}/{repo}/notes")
+async def update_repo_notes(owner: str, repo: str, body: NoteUpdateRequest) -> dict:
+    ok = await db.update_notes_and_tags(
+        f"{owner}/{repo}",
+        user_note=body.user_note,
+        user_tags=body.user_tags,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="项目不存在")
+    return {"ok": True, "user_note": body.user_note.strip(), "user_tags": body.user_tags}
+
+
 @router.delete("/repos/{owner}/{repo}")
 async def delete_repo(owner: str, repo: str) -> dict:
     ok = await db.delete_repository(f"{owner}/{repo}")
@@ -357,31 +551,33 @@ async def delete_repo(owner: str, repo: str) -> dict:
 @router.post("/compare", response_model=ComparisonReport)
 async def compare_repos(body: CompareRequest) -> ComparisonReport:
     cfg = await db.get_runtime_config()
-    crawler = GitHubCrawler(token=cfg.github_token)
     analyzed_list: list[AnalyzedRepo] = []
 
-    for raw_name in body.repo_full_names:
-        full_name = parse_repo_identifier(raw_name) or raw_name.strip()
-        cached = await db.get_cached_repo(full_name)
-        if cached and cached[2]:
-            meta, health, analysis, bookmarked, req = cached
-            analyzed_list.append(
-                AnalyzedRepo(
-                    repo=meta,
-                    health=health,
-                    analysis=analysis,
-                    requirement=req,
-                    analyzed_at=meta.crawled_at or utc_now_iso(),
-                    bookmarked=bookmarked,
+    async with GitHubCrawler(token=cfg.github_token) as crawler:
+        for raw_name in body.repo_full_names:
+            full_name = parse_repo_identifier(raw_name) or raw_name.strip()
+            cached = await db.get_cached_repo(full_name)
+            if cached and cached[2]:
+                meta, health, analysis, bookmarked, req, user_note, user_tags = cached
+                analyzed_list.append(
+                    AnalyzedRepo(
+                        repo=meta,
+                        health=health,
+                        analysis=analysis,
+                        requirement=req,
+                        analyzed_at=meta.crawled_at or utc_now_iso(),
+                        bookmarked=bookmarked,
+                        user_note=user_note,
+                        user_tags=user_tags,
+                    )
                 )
-            )
-        else:
-            meta = await crawler.fetch_repository_details(full_name)
-            health = evaluate_health(meta)
-            analysis = await analyze_repository(meta, health, body.requirement or "多项目横向对比分析", cfg)
-            saved = await db.upsert_repository(meta, health, analysis=analysis, requirement=body.requirement)
-            if saved:
-                analyzed_list.append(saved)
+            else:
+                meta = await crawler.fetch_repository_details(full_name)
+                health = evaluate_health(meta)
+                analysis = await analyze_repository(meta, health, body.requirement or "多项目横向对比分析", cfg)
+                saved = await db.upsert_repository(meta, health, analysis=analysis, requirement=body.requirement)
+                if saved:
+                    analyzed_list.append(saved)
 
     if len(analyzed_list) < 2:
         raise HTTPException(status_code=400, detail="至少需要 2 个有效项目才能进行横向对比")

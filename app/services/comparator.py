@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import csv
+import io
 import json
 import uuid
 from typing import Any
@@ -131,6 +133,7 @@ async def generate_comparison(
     matrix = _build_base_matrix(repos)
     recommendation, best_for = _build_heuristic_synthesis(repos, requirement)
     mode = "heuristic"
+    fallback_reason = ""
 
     if config.llm_api_key.strip() and config.llm_api_base.strip():
         summary_payload = [
@@ -214,8 +217,12 @@ async def generate_comparison(
                                 )
                             )
                     mode = "llm"
-        except Exception:
-            pass
+                else:
+                    fallback_reason = "LLM 对比返回格式异常，已使用结构化规则对比"
+        except httpx.HTTPStatusError as exc:
+            fallback_reason = f"LLM 对比调用失败（HTTP {exc.response.status_code}），已使用结构化规则对比"
+        except Exception as exc:
+            fallback_reason = f"LLM 对比连接异常（{type(exc).__name__}），已使用结构化规则对比"
 
     return ComparisonReport(
         id=uuid.uuid4().hex[:12],
@@ -226,6 +233,7 @@ async def generate_comparison(
         matrix=matrix,
         repos=repos,
         analysis_mode=mode,
+        fallback_reason=fallback_reason,
         created_at=utc_now_iso(),
     )
 
@@ -277,6 +285,12 @@ def render_repo_markdown(item: AnalyzedRepo) -> str:
             *[f"- [风险] {w}" for w in a.adoption_risks],
         ]
     )
+    if item.user_note or item.user_tags:
+        lines.extend(["", "## 6. 个人调研笔记"])
+        if item.user_tags:
+            lines.append(f"- **标签**: {', '.join(item.user_tags)}")
+        if item.user_note:
+            lines.append(item.user_note)
     return "\n".join(lines) + "\n"
 
 
@@ -307,3 +321,85 @@ def render_comparison_markdown(report: ComparisonReport) -> str:
         *rows,
     ]
     return "\n".join(lines) + "\n"
+
+
+def render_batch_csv(items: list[AnalyzedRepo]) -> str:
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "仓库",
+            "URL",
+            "匹配度",
+            "推荐定位",
+            "健康度",
+            "健康等级",
+            "Stars",
+            "Forks",
+            "主语言",
+            "开源协议",
+            "架构模式",
+            "技术栈",
+            "可复用模块",
+            "一句话定位",
+            "匹配说明",
+        ]
+    )
+    for item in items:
+        writer.writerow(
+            [
+                item.repo.full_name,
+                item.repo.html_url,
+                item.analysis.match_score,
+                item.analysis.reference_type,
+                item.health.total_score,
+                item.health.grade,
+                item.repo.stars,
+                item.repo.forks,
+                item.repo.language,
+                item.health.license_type,
+                item.analysis.architecture.pattern,
+                ", ".join(item.analysis.architecture.tech_stack),
+                " / ".join(m.name for m in item.analysis.reusable_modules),
+                item.analysis.one_liner,
+                item.analysis.match_summary,
+            ]
+        )
+    return buf.getvalue()
+
+
+def render_batch_markdown(requirement: str, items: list[AnalyzedRepo]) -> str:
+    lines = [
+        "# GitHub 开源项目调研汇总报告",
+        "",
+        f"- **调研需求**: {requirement or '多项目调研'}",
+        f"- **候选数量**: {len(items)} 个",
+        "",
+        "| 排名 | 仓库 | 匹配度 | 定位 | 健康度 | Stars | 协议 | 架构模式 | 可复用模块 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for idx, it in enumerate(items, 1):
+        mods = " / ".join(m.name for m in it.analysis.reusable_modules[:2]) or "-"
+        lines.append(
+            f"| {idx} | [{it.repo.full_name}]({it.repo.html_url}) | {it.analysis.match_score} | "
+            f"{it.analysis.reference_type} | {it.health.total_score} ({it.health.grade}) | "
+            f"{it.repo.stars:,} | {it.health.license_type} | {it.analysis.architecture.pattern} | {mods} |"
+        )
+    lines.append("")
+    for idx, it in enumerate(items, 1):
+        lines.extend(
+            [
+                f"## {idx}. {it.repo.full_name}",
+                f"> {it.analysis.one_liner}",
+                "",
+                it.analysis.match_summary,
+                "",
+                "- **可借鉴模块**："
+                + "；".join(
+                    f"**{m.name}** (`{m.path_hint or '/'}`) — {m.how_to_reference}"
+                    for m in it.analysis.reusable_modules
+                ),
+                "",
+            ]
+        )
+    return "\n".join(lines)

@@ -5,6 +5,7 @@ import base64
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -12,6 +13,7 @@ from app.database import utc_now_iso
 from app.models import RepoMetadata
 
 GITHUB_API_BASE = "https://api.github.com"
+RAW_GITHUB_BASE = "https://raw.githubusercontent.com"
 
 MANIFEST_CANDIDATES = (
     "package.json",
@@ -27,6 +29,63 @@ MANIFEST_CANDIDATES = (
     "docker-compose.yaml",
     "Dockerfile",
 )
+
+README_CANDIDATES = (
+    "README.md",
+    "readme.md",
+    "README.MD",
+    "Readme.md",
+    "README.rst",
+)
+
+NON_ENGINEERING_NAME_PATTERNS = (
+    "awesome-",
+    "-awesome",
+    "awesome_",
+    "roadmap",
+    "interview",
+    "cheatsheet",
+    "cheat-sheet",
+    "curated-list",
+    "study-notes",
+    "books",
+    "tutorials",
+    "tutorial-",
+    "papers",
+    "reading-list",
+    "resources",
+    "collection",
+)
+
+NON_ENGINEERING_DESC_PATTERNS = (
+    "curated list",
+    "awesome list",
+    "collection of",
+    "list of ",
+    "a list of",
+    "free programming books",
+    "interview questions",
+    "study notes",
+    "learning path",
+    "学习路线",
+    "面试题",
+    "资源汇总",
+    "合集",
+    "导航",
+)
+
+NON_ENGINEERING_TOPICS = {
+    "awesome",
+    "awesome-list",
+    "curated-list",
+    "resources",
+    "roadmap",
+    "interview-questions",
+    "cheatsheet",
+    "books",
+    "reading-list",
+    "tutorials",
+}
 
 
 class GitHubRateLimitError(RuntimeError):
@@ -55,6 +114,26 @@ def parse_repo_identifier(raw: str) -> str | None:
     return f"{owner}/{repo}"
 
 
+def is_non_engineering_repo(item: dict[str, Any]) -> bool:
+    """Detect awesome lists, curated link collections, and doc-only tutorial repositories."""
+    name = (item.get("name") or "").lower()
+    desc = (item.get("description") or "").lower()
+    lang = (item.get("language") or "").strip().lower()
+    topics = {str(t).lower() for t in (item.get("topics") or [])}
+
+    if topics & NON_ENGINEERING_TOPICS:
+        return True
+    if any(pat in name for pat in NON_ENGINEERING_NAME_PATTERNS):
+        return True
+    if any(pat in desc for pat in NON_ENGINEERING_DESC_PATTERNS):
+        return True
+    if not lang or lang in {"markdown", "tex", "html"}:
+        # Pure markdown / no-language repos are rarely reusable codebases unless explicitly named as a framework
+        if not lang or lang == "markdown":
+            return True
+    return False
+
+
 class GitHubCrawler:
     def __init__(self, token: str = "", timeout: float = 20.0) -> None:
         self.token = token.strip()
@@ -62,12 +141,29 @@ class GitHubCrawler:
         self._headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "RepoScout/0.1 (+https://github.com)",
+            "User-Agent": "RepoScout/0.2 (+https://github.com)",
         }
         if self.token:
             self._headers["Authorization"] = f"Bearer {self.token}"
 
-    def _client(self) -> httpx.AsyncClient:
+        self._api_client: httpx.AsyncClient | None = None
+        self._raw_client: httpx.AsyncClient | None = None
+        self.core_remaining: int | None = None
+
+    async def __aenter__(self) -> "GitHubCrawler":
+        self._api_client = self._make_api_client()
+        self._raw_client = self._make_raw_client()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        if self._api_client is not None:
+            await self._api_client.aclose()
+            self._api_client = None
+        if self._raw_client is not None:
+            await self._raw_client.aclose()
+            self._raw_client = None
+
+    def _make_api_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             base_url=GITHUB_API_BASE,
             headers=self._headers,
@@ -75,14 +171,43 @@ class GitHubCrawler:
             follow_redirects=True,
         )
 
+    def _make_raw_client(self) -> httpx.AsyncClient:
+        raw_headers = {"User-Agent": "RepoScout/0.2 (+https://github.com)"}
+        if self.token:
+            raw_headers["Authorization"] = f"Bearer {self.token}"
+        return httpx.AsyncClient(
+            base_url=RAW_GITHUB_BASE,
+            headers=raw_headers,
+            timeout=min(self.timeout, 12.0),
+            follow_redirects=True,
+        )
+
+    def _update_rate_limit(self, resp: httpx.Response) -> None:
+        rem = resp.headers.get("X-RateLimit-Remaining")
+        if rem is not None and rem.isdigit():
+            self.core_remaining = int(rem)
+
+    @property
+    def _is_quota_saver(self) -> bool:
+        """Skip secondary API calls when unauthenticated or remaining core quota is low."""
+        if not self.token:
+            return True
+        if self.core_remaining is not None and self.core_remaining < 20:
+            return True
+        return False
+
     async def get_rate_limit(self) -> dict[str, Any]:
-        async with self._client() as client:
+        client = self._api_client or self._make_api_client()
+        owns = self._api_client is None
+        try:
             resp = await client.get("/rate_limit")
             if resp.status_code != 200:
-                return {"remaining": None, "limit": None, "reset": None}
+                return {"core_remaining": None, "core_limit": None, "core_reset": None}
             data = resp.json()
             core = data.get("resources", {}).get("core", {})
             search = data.get("resources", {}).get("search", {})
+            if isinstance(core.get("remaining"), int):
+                self.core_remaining = core["remaining"]
             return {
                 "core_remaining": core.get("remaining"),
                 "core_limit": core.get("limit"),
@@ -90,6 +215,49 @@ class GitHubCrawler:
                 "search_remaining": search.get("remaining"),
                 "search_limit": search.get("limit"),
             }
+        finally:
+            if owns:
+                await client.aclose()
+
+    async def verify_token(self) -> tuple[bool, str, dict[str, Any]]:
+        """Validate GitHub API connectivity and token validity."""
+        client = self._api_client or self._make_api_client()
+        owns = self._api_client is None
+        try:
+            rl_resp = await client.get("/rate_limit")
+            if rl_resp.status_code == 401:
+                return False, "GitHub Token 无效或已过期（HTTP 401）", {}
+            if rl_resp.status_code != 200:
+                return False, f"GitHub API 返回异常状态码 HTTP {rl_resp.status_code}", {}
+
+            data = rl_resp.json()
+            core = data.get("resources", {}).get("core", {})
+            search = data.get("resources", {}).get("search", {})
+            rl_info = {
+                "core_remaining": core.get("remaining"),
+                "core_limit": core.get("limit"),
+                "search_remaining": search.get("remaining"),
+                "search_limit": search.get("limit"),
+            }
+            if self.token:
+                user_resp = await client.get("/user")
+                login = user_resp.json().get("login") if user_resp.status_code == 200 else ""
+                who = f"（已认证账号 @{login}）" if login else "（已认证 Token）"
+                return (
+                    True,
+                    f"GitHub 连接成功{who}，剩余核心额度 {rl_info['core_remaining']}/{rl_info['core_limit']}",
+                    rl_info,
+                )
+            return (
+                True,
+                f"GitHub 匿名访问可用，剩余核心额度 {rl_info['core_remaining']}/{rl_info['core_limit']}（建议配置 Token 提升至 5000/h）",
+                rl_info,
+            )
+        except Exception as exc:
+            return False, f"连接 GitHub API 失败：{exc}", {}
+        finally:
+            if owns:
+                await client.aclose()
 
     async def search_repositories(
         self,
@@ -100,13 +268,22 @@ class GitHubCrawler:
         limit: int = 8,
         sort_by: str = "best-match",
         include_archived: bool = False,
+        exclude_awesome: bool = True,
+        updated_within_days: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Execute one or more search queries and deduplicate/rank candidate repositories."""
+        """Execute search queries, filter non-engineering noise, and rank via reciprocal rank fusion."""
         seen: dict[str, dict[str, Any]] = {}
         rank_scores: dict[str, float] = {}
 
-        per_query = max(limit, 10)
-        async with self._client() as client:
+        per_query = min(max(limit * 2, 15), 30)
+        client = self._api_client or self._make_api_client()
+        owns = self._api_client is None
+        try:
+            pushed_cutoff = ""
+            if updated_within_days and updated_within_days > 0:
+                cutoff_dt = datetime.now(timezone.utc) - timedelta(days=updated_within_days)
+                pushed_cutoff = f"pushed:>={cutoff_dt.strftime('%Y-%m-%d')}"
+
             for q_idx, raw_q in enumerate(queries):
                 parts = [raw_q.strip()]
                 if min_stars > 0:
@@ -115,11 +292,13 @@ class GitHubCrawler:
                     parts.append(f"language:{language.strip()}")
                 if not include_archived:
                     parts.append("archived:false")
+                if pushed_cutoff:
+                    parts.append(pushed_cutoff)
                 final_query = " ".join(parts)
 
                 params: dict[str, Any] = {
                     "q": final_query,
-                    "per_page": min(per_query, 30),
+                    "per_page": per_query,
                 }
                 if sort_by == "stars":
                     params["sort"] = "stars"
@@ -131,7 +310,7 @@ class GitHubCrawler:
                 resp = await client.get("/search/repositories", params=params)
                 if resp.status_code == 403 and resp.headers.get("X-RateLimit-Remaining") == "0":
                     raise GitHubRateLimitError(
-                        "GitHub API 速率限制已耗尽。请在右上角设置中配置 GITHUB_TOKEN（可将额度从 60 次/小时提升至 5000 次/小时）。"
+                        "GitHub 搜索速率限制已耗尽。请在右上角「引擎配置」中添加 GITHUB_TOKEN 后重试。"
                     )
                 if resp.status_code != 200:
                     continue
@@ -141,11 +320,15 @@ class GitHubCrawler:
                     full_name = item.get("full_name")
                     if not full_name:
                         continue
-                    # Reciprocal rank fusion across multiple queries
+                    if exclude_awesome and is_non_engineering_repo(item):
+                        continue
                     score = 1.0 / (pos + 1 + q_idx * 0.5)
                     rank_scores[full_name] = rank_scores.get(full_name, 0.0) + score
                     if full_name not in seen:
                         seen[full_name] = item
+        finally:
+            if owns:
+                await client.aclose()
 
         ordered = sorted(
             seen.values(),
@@ -160,13 +343,19 @@ class GitHubCrawler:
         *,
         base_item: dict[str, Any] | None = None,
     ) -> RepoMetadata:
-        """Crawl full metadata, README, directory tree, languages, releases, commits, and manifests."""
-        async with self._client() as client:
+        """Crawl metadata, README, tree, languages, releases, commits, and manifests with quota conservation."""
+        api_client = self._api_client or self._make_api_client()
+        raw_client = self._raw_client or self._make_raw_client()
+        owns_api = self._api_client is None
+        owns_raw = self._raw_client is None
+
+        try:
             if base_item is None:
-                resp = await client.get(f"/repos/{full_name}")
+                resp = await api_client.get(f"/repos/{full_name}")
+                self._update_rate_limit(resp)
                 if resp.status_code == 403 and resp.headers.get("X-RateLimit-Remaining") == "0":
                     raise GitHubRateLimitError(
-                        "GitHub API 速率限制已耗尽。请配置 GITHUB_TOKEN 后重试。"
+                        "GitHub API 速率限制已耗尽。请在「引擎配置」中添加 GITHUB_TOKEN 后重试。"
                     )
                 if resp.status_code == 404:
                     raise ValueError(f"未找到 GitHub 仓库：{full_name}")
@@ -175,25 +364,37 @@ class GitHubCrawler:
 
             default_branch = base_item.get("default_branch") or "main"
 
-            # Fetch supplementary signals concurrently
-            readme_task = self._fetch_readme(client, full_name)
-            tree_task = self._fetch_tree(client, full_name, default_branch)
-            lang_task = self._fetch_languages(client, full_name)
-            releases_task = self._fetch_releases(client, full_name)
-            commits_task = self._fetch_recent_commits_count(client, full_name)
+            # Always fetch README (raw-first, zero API quota!) and directory tree (1 API call)
+            readme_task = self._fetch_readme(api_client, raw_client, full_name, default_branch)
+            tree_task = self._fetch_tree(api_client, full_name, default_branch)
 
-            readme_text, tree_paths, languages, (latest_release, releases_count), commits_30d = (
-                await asyncio.gather(
-                    readme_task,
-                    tree_task,
-                    lang_task,
-                    releases_task,
-                    commits_task,
+            if self._is_quota_saver:
+                readme_text, tree_paths = await asyncio.gather(readme_task, tree_task)
+                primary_lang = base_item.get("language") or ""
+                languages = {primary_lang: 100} if primary_lang else {}
+                latest_release, releases_count = "", 0
+                commits_30d = 0
+            else:
+                lang_task = self._fetch_languages(api_client, full_name)
+                releases_task = self._fetch_releases(api_client, full_name)
+                commits_task = self._fetch_recent_commits_count(api_client, full_name)
+                readme_text, tree_paths, languages, (latest_release, releases_count), commits_30d = (
+                    await asyncio.gather(
+                        readme_task,
+                        tree_task,
+                        lang_task,
+                        releases_task,
+                        commits_task,
+                    )
                 )
-            )
 
-            # Fetch up to 3 root manifests discovered in the tree
-            manifests = await self._fetch_manifests(client, full_name, tree_paths)
+            # Fetch manifests via raw.githubusercontent.com first (zero API quota!)
+            manifests = await self._fetch_manifests(api_client, raw_client, full_name, default_branch, tree_paths)
+        finally:
+            if owns_api:
+                await api_client.aclose()
+            if owns_raw:
+                await raw_client.aclose()
 
         license_info = base_item.get("license") or {}
         owner_info = base_item.get("owner") or {}
@@ -230,37 +431,98 @@ class GitHubCrawler:
             crawled_at=utc_now_iso(),
         )
 
-    async def _fetch_readme(self, client: httpx.AsyncClient, full_name: str) -> str:
+    async def fetch_file_content(
+        self,
+        full_name: str,
+        branch: str,
+        file_path: str,
+        *,
+        max_chars: int = 18000,
+    ) -> tuple[str, bool, str]:
+        """Fetch an arbitrary repository file on demand (raw.githubusercontent.com first, REST fallback)."""
+        clean_path = file_path.strip().lstrip("/")
+        if not clean_path or ".." in clean_path.split("/"):
+            raise ValueError("非法文件路径")
+
+        encoded_path = "/".join(quote(seg, safe="") for seg in clean_path.split("/"))
+        raw_client = self._raw_client or self._make_raw_client()
+        api_client = self._api_client or self._make_api_client()
+        owns_raw = self._raw_client is None
+        owns_api = self._api_client is None
         try:
-            resp = await client.get(f"/repos/{full_name}/readme")
+            raw_resp = await raw_client.get(f"/{full_name}/{branch}/{encoded_path}")
+            if raw_resp.status_code == 200:
+                text = raw_resp.text
+                truncated = len(text) > max_chars
+                return text[:max_chars], truncated, "raw"
+
+            api_resp = await api_client.get(f"/repos/{full_name}/contents/{encoded_path}", params={"ref": branch})
+            self._update_rate_limit(api_resp)
+            if api_resp.status_code == 404:
+                raise FileNotFoundError(f"未找到文件：{clean_path}")
+            if api_resp.status_code == 403 and api_resp.headers.get("X-RateLimit-Remaining") == "0":
+                raise GitHubRateLimitError("GitHub API 速率限制已耗尽，请配置 GITHUB_TOKEN 后重试。")
+            api_resp.raise_for_status()
+            data = api_resp.json()
+            if isinstance(data, list):
+                raise ValueError("目标路径为目录，请选择具体代码文件")
+            encoded = data.get("content", "")
+            decoded = base64.b64decode(encoded).decode("utf-8", errors="ignore") if encoded else ""
+            truncated = len(decoded) > max_chars
+            return decoded[:max_chars], truncated, "api"
+        finally:
+            if owns_raw:
+                await raw_client.aclose()
+            if owns_api:
+                await api_client.aclose()
+
+    async def _fetch_readme(
+        self,
+        api_client: httpx.AsyncClient,
+        raw_client: httpx.AsyncClient,
+        full_name: str,
+        branch: str,
+    ) -> str:
+        # 1. Try raw.githubusercontent.com first (0 API quota!)
+        for fname in README_CANDIDATES:
+            try:
+                resp = await raw_client.get(f"/{full_name}/{branch}/{fname}")
+                if resp.status_code == 200 and resp.text.strip():
+                    return resp.text.strip()
+            except Exception:
+                continue
+
+        # 2. Fallback to REST API if custom README filename exists
+        try:
+            resp = await api_client.get(f"/repos/{full_name}/readme")
+            self._update_rate_limit(resp)
             if resp.status_code != 200:
                 return ""
             data = resp.json()
             encoded = data.get("content", "")
             if not encoded:
                 return ""
-            decoded = base64.b64decode(encoded).decode("utf-8", errors="ignore")
-            return decoded.strip()
+            return base64.b64decode(encoded).decode("utf-8", errors="ignore").strip()
         except Exception:
             return ""
 
     async def _fetch_tree(self, client: httpx.AsyncClient, full_name: str, branch: str) -> list[str]:
         try:
             resp = await client.get(f"/repos/{full_name}/git/trees/{branch}", params={"recursive": "1"})
+            self._update_rate_limit(resp)
             if resp.status_code != 200:
                 return []
             raw_tree = resp.json().get("tree", [])
-            # Keep depth <= 2 entries first, plus key config/workflow files, capped at 140 paths
             selected: list[str] = []
             for entry in raw_tree:
                 path = entry.get("path", "")
                 if not path:
                     continue
                 depth = path.count("/")
-                if depth <= 1 or path.startswith(".github/workflows/"):
+                if depth <= 2 or path.startswith(".github/workflows/"):
                     suffix = "/" if entry.get("type") == "tree" else ""
                     selected.append(f"{path}{suffix}")
-                if len(selected) >= 140:
+                if len(selected) >= 180:
                     break
             return selected
         except Exception:
@@ -269,6 +531,7 @@ class GitHubCrawler:
     async def _fetch_languages(self, client: httpx.AsyncClient, full_name: str) -> dict[str, int]:
         try:
             resp = await client.get(f"/repos/{full_name}/languages")
+            self._update_rate_limit(resp)
             if resp.status_code != 200:
                 return {}
             data = resp.json()
@@ -281,6 +544,7 @@ class GitHubCrawler:
     async def _fetch_releases(self, client: httpx.AsyncClient, full_name: str) -> tuple[str, int]:
         try:
             resp = await client.get(f"/repos/{full_name}/releases", params={"per_page": 5})
+            self._update_rate_limit(resp)
             if resp.status_code != 200:
                 return "", 0
             items = resp.json()
@@ -298,6 +562,7 @@ class GitHubCrawler:
                 f"/repos/{full_name}/commits",
                 params={"since": since, "per_page": 20},
             )
+            self._update_rate_limit(resp)
             if resp.status_code != 200:
                 return 0
             items = resp.json()
@@ -307,22 +572,35 @@ class GitHubCrawler:
 
     async def _fetch_manifests(
         self,
-        client: httpx.AsyncClient,
+        api_client: httpx.AsyncClient,
+        raw_client: httpx.AsyncClient,
         full_name: str,
+        branch: str,
         tree_paths: list[str],
     ) -> dict[str, str]:
         root_files = {p for p in tree_paths if "/" not in p}
         targets = [name for name in MANIFEST_CANDIDATES if name in root_files][:3]
+        if not targets and not tree_paths:
+            # If tree failed (e.g. rate limit), probe top 3 common manifests via raw (0 quota!)
+            targets = ["package.json", "pyproject.toml", "go.mod"]
         if not targets:
             return {}
 
         async def _get_file(filename: str) -> tuple[str, str]:
             try:
-                resp = await client.get(f"/repos/{full_name}/contents/{filename}")
+                raw_resp = await raw_client.get(f"/{full_name}/{branch}/{filename}")
+                if raw_resp.status_code == 200 and raw_resp.text.strip():
+                    return filename, raw_resp.text[:3500]
+            except Exception:
+                pass
+            if self._is_quota_saver:
+                return filename, ""
+            try:
+                resp = await api_client.get(f"/repos/{full_name}/contents/{filename}")
+                self._update_rate_limit(resp)
                 if resp.status_code != 200:
                     return filename, ""
-                data = resp.json()
-                encoded = data.get("content", "")
+                encoded = resp.json().get("content", "")
                 if not encoded:
                     return filename, ""
                 decoded = base64.b64decode(encoded).decode("utf-8", errors="ignore")

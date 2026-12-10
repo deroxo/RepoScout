@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiosqlite
 
 from app.config import settings
 from app.models import (
+    AnalysisHistoryItem,
     AnalyzedRepo,
     ComparisonReport,
     HealthReport,
@@ -24,6 +26,16 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_cache_fresh(crawled_at: str, ttl_hours: int) -> bool:
+    if not crawled_at or ttl_hours <= 0:
+        return False
+    try:
+        crawled_dt = datetime.fromisoformat(crawled_at.replace("Z", "+00:00"))
+        return datetime.now(timezone.utc) - crawled_dt <= timedelta(hours=ttl_hours)
+    except ValueError:
+        return False
+
+
 def _mask_secret(value: str) -> str:
     if not value:
         return ""
@@ -32,9 +44,22 @@ def _mask_secret(value: str) -> str:
     return f"{value[:4]}...{value[-4:]}"
 
 
+def _build_fts_query(raw: str) -> str:
+    tokens = re.findall(r"[A-Za-z0-9_+#.-]+|[\u4e00-\u9fff]+", raw.strip())
+    if not tokens:
+        return ""
+    parts = []
+    for tok in tokens[:8]:
+        safe = tok.replace('"', "")
+        if safe:
+            parts.append(f'"{safe}"*')
+    return " AND ".join(parts)
+
+
 class Database:
     def __init__(self, db_path: Path | None = None) -> None:
         self._db_path = db_path or settings.db_file
+        self._fts_enabled = False
 
     @property
     def db_path(self) -> Path:
@@ -60,9 +85,20 @@ class Database:
                     latest_requirement TEXT DEFAULT '',
                     bookmarked INTEGER DEFAULT 0,
                     user_note TEXT DEFAULT '',
+                    user_tags_json TEXT DEFAULT '[]',
                     crawled_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS repo_analyses_history (
+                    id TEXT PRIMARY KEY,
+                    full_name TEXT NOT NULL,
+                    requirement TEXT NOT NULL,
+                    analysis_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_repo_history_name
+                    ON repo_analyses_history (LOWER(full_name), created_at DESC);
 
                 CREATE TABLE IF NOT EXISTS search_sessions (
                     id TEXT PRIMARY KEY,
@@ -83,7 +119,102 @@ class Database:
                 );
                 """
             )
+
+            # Safe schema migration for existing DBs missing user_tags_json
+            async with db.execute("PRAGMA table_info(repositories)") as cur:
+                cols = {row[1] async for row in cur}
+            if "user_tags_json" not in cols:
+                await db.execute("ALTER TABLE repositories ADD COLUMN user_tags_json TEXT DEFAULT '[]'")
+
+            # Optional SQLite FTS5 index for fast multi-term search
+            try:
+                await db.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS repositories_fts USING fts5(
+                        full_name UNINDEXED,
+                        searchable_text,
+                        tokenize='unicode61'
+                    )
+                    """
+                )
+                self._fts_enabled = True
+            except Exception:
+                self._fts_enabled = False
+
             await db.commit()
+
+        if self._fts_enabled:
+            await self._backfill_fts_if_needed()
+
+    async def _backfill_fts_if_needed(self) -> None:
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT COUNT(*) FROM repositories WHERE latest_analysis_json IS NOT NULL") as c1:
+                repo_cnt = (await c1.fetchone())[0]
+            async with db.execute("SELECT COUNT(*) FROM repositories_fts") as c2:
+                fts_cnt = (await c2.fetchone())[0]
+            if repo_cnt > 0 and fts_cnt < repo_cnt:
+                await db.execute("DELETE FROM repositories_fts")
+                async with db.execute(
+                    "SELECT full_name, metadata_json, latest_analysis_json, latest_requirement, user_note, user_tags_json FROM repositories WHERE latest_analysis_json IS NOT NULL"
+                ) as cur:
+                    async for row in cur:
+                        repo = RepoMetadata.model_validate_json(row["metadata_json"])
+                        analysis = RepoAnalysis.model_validate_json(row["latest_analysis_json"])
+                        tags = json.loads(row["user_tags_json"] or "[]")
+                        blob = self._compose_fts_blob(
+                            repo, analysis, row["latest_requirement"] or "", row["user_note"] or "", tags
+                        )
+                        await db.execute(
+                            "INSERT INTO repositories_fts (full_name, searchable_text) VALUES (?, ?)",
+                            (row["full_name"], blob),
+                        )
+                await db.commit()
+
+    @staticmethod
+    def _compose_fts_blob(
+        repo: RepoMetadata,
+        analysis: RepoAnalysis | None,
+        requirement: str,
+        user_note: str,
+        user_tags: list[str],
+    ) -> str:
+        parts = [
+            repo.full_name,
+            repo.description,
+            repo.language,
+            " ".join(repo.topics),
+            requirement,
+            user_note,
+            " ".join(user_tags),
+        ]
+        if analysis:
+            parts.extend(
+                [
+                    analysis.one_liner,
+                    analysis.match_summary,
+                    analysis.reference_type,
+                    analysis.architecture.pattern,
+                    " ".join(analysis.architecture.tech_stack),
+                    " ".join(analysis.core_features),
+                    " ".join(f"{m.name} {m.business_scenario}" for m in analysis.reusable_modules),
+                ]
+            )
+        return " ".join(p for p in parts if p)
+
+    async def _sync_fts_row(
+        self,
+        db: aiosqlite.Connection,
+        full_name: str,
+        blob: str,
+    ) -> None:
+        if not self._fts_enabled:
+            return
+        await db.execute("DELETE FROM repositories_fts WHERE LOWER(full_name) = LOWER(?)", (full_name,))
+        await db.execute(
+            "INSERT INTO repositories_fts (full_name, searchable_text) VALUES (?, ?)",
+            (full_name, blob),
+        )
 
     async def get_runtime_config(self) -> RuntimeConfig:
         overrides: dict[str, str] = {}
@@ -156,12 +287,18 @@ class Database:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                "SELECT bookmarked, latest_analysis_json, latest_requirement FROM repositories WHERE full_name = ?",
+                """
+                SELECT bookmarked, latest_analysis_json, latest_requirement, user_note, user_tags_json
+                FROM repositories WHERE full_name = ?
+                """,
                 (repo.full_name,),
             ) as cur:
                 existing = await cur.fetchone()
 
             bookmarked = bool(existing["bookmarked"]) if existing else False
+            user_note = (existing["user_note"] or "") if existing else ""
+            user_tags = json.loads(existing["user_tags_json"] or "[]") if existing else []
+
             analysis_json = (
                 analysis.model_dump_json()
                 if analysis is not None
@@ -173,9 +310,9 @@ class Database:
                 """
                 INSERT INTO repositories (
                     full_name, metadata_json, health_json, latest_analysis_json,
-                    latest_requirement, bookmarked, crawled_at, updated_at
+                    latest_requirement, bookmarked, user_note, user_tags_json, crawled_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(full_name) DO UPDATE SET
                     metadata_json=excluded.metadata_json,
                     health_json=excluded.health_json,
@@ -194,31 +331,57 @@ class Database:
                     analysis_json,
                     req_val,
                     1 if bookmarked else 0,
+                    user_note,
+                    json.dumps(user_tags, ensure_ascii=False),
                     repo.crawled_at or now,
                     now,
                 ),
             )
+
+            final_analysis = (
+                analysis
+                if analysis is not None
+                else (RepoAnalysis.model_validate_json(analysis_json) if analysis_json else None)
+            )
+
+            # Append perspective to analysis history when a new analysis is supplied
+            if analysis is not None:
+                await db.execute(
+                    """
+                    INSERT INTO repo_analyses_history (id, full_name, requirement, analysis_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (uuid.uuid4().hex[:12], repo.full_name, req_val or "综合评估", analysis.model_dump_json(), now),
+                )
+
+            if final_analysis is not None:
+                blob = self._compose_fts_blob(repo, final_analysis, req_val, user_note, user_tags)
+                await self._sync_fts_row(db, repo.full_name, blob)
+
             await db.commit()
 
-        if analysis is None and analysis_json:
-            analysis = RepoAnalysis.model_validate_json(analysis_json)
-        if analysis is None:
+        if final_analysis is None:
             return None
         return AnalyzedRepo(
             repo=repo,
             health=health,
-            analysis=analysis,
+            analysis=final_analysis,
             requirement=req_val,
             analyzed_at=now,
             bookmarked=bookmarked,
+            user_note=user_note,
+            user_tags=user_tags,
         )
 
-    async def get_cached_repo(self, full_name: str) -> tuple[RepoMetadata, HealthReport, RepoAnalysis | None, bool, str] | None:
+    async def get_cached_repo(
+        self, full_name: str
+    ) -> tuple[RepoMetadata, HealthReport, RepoAnalysis | None, bool, str, str, list[str]] | None:
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
-                SELECT metadata_json, health_json, latest_analysis_json, bookmarked, latest_requirement
+                SELECT metadata_json, health_json, latest_analysis_json, bookmarked,
+                       latest_requirement, user_note, user_tags_json
                 FROM repositories
                 WHERE LOWER(full_name) = LOWER(?)
                 """,
@@ -234,7 +397,41 @@ class Database:
                     if row["latest_analysis_json"]
                     else None
                 )
-                return meta, health, analysis, bool(row["bookmarked"]), row["latest_requirement"] or ""
+                return (
+                    meta,
+                    health,
+                    analysis,
+                    bool(row["bookmarked"]),
+                    row["latest_requirement"] or "",
+                    row["user_note"] or "",
+                    json.loads(row["user_tags_json"] or "[]"),
+                )
+
+    async def list_repo_history(self, full_name: str, limit: int = 12) -> list[AnalysisHistoryItem]:
+        items: list[AnalysisHistoryItem] = []
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT id, full_name, requirement, analysis_json, created_at
+                FROM repo_analyses_history
+                WHERE LOWER(full_name) = LOWER(?)
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (full_name, limit),
+            ) as cur:
+                async for row in cur:
+                    items.append(
+                        AnalysisHistoryItem(
+                            id=row["id"],
+                            full_name=row["full_name"],
+                            requirement=row["requirement"],
+                            analysis=RepoAnalysis.model_validate_json(row["analysis_json"]),
+                            created_at=row["created_at"],
+                        )
+                    )
+        return items
 
     async def list_repositories(
         self,
@@ -242,22 +439,54 @@ class Database:
         bookmarked_only: bool = False,
         query: str = "",
         language: str = "",
+        tag: str = "",
         limit: int = 100,
     ) -> list[AnalyzedRepo]:
+        q_clean = query.strip()
+        lang_lower = language.strip().lower()
+        tag_lower = tag.strip().lower()
+
+        matched_names: list[str] | None = None
+        if q_clean and self._fts_enabled:
+            fts_q = _build_fts_query(q_clean)
+            if fts_q:
+                try:
+                    async with aiosqlite.connect(self.db_path) as db:
+                        async with db.execute(
+                            """
+                            SELECT full_name FROM repositories_fts
+                            WHERE repositories_fts MATCH ?
+                            ORDER BY bm25(repositories_fts)
+                            LIMIT ?
+                            """,
+                            (fts_q, limit * 2),
+                        ) as cur:
+                            matched_names = [row[0] async for row in cur]
+                except Exception:
+                    matched_names = None
+
         sql = """
-            SELECT metadata_json, health_json, latest_analysis_json, latest_requirement, bookmarked, updated_at
+            SELECT metadata_json, health_json, latest_analysis_json, latest_requirement,
+                   bookmarked, user_note, user_tags_json, updated_at
             FROM repositories
             WHERE latest_analysis_json IS NOT NULL
         """
         params: list[object] = []
         if bookmarked_only:
             sql += " AND bookmarked = 1"
+
+        if matched_names is not None:
+            if not matched_names:
+                return []
+            placeholders = ",".join("?" for _ in matched_names)
+            sql += f" AND full_name IN ({placeholders})"
+            params.extend(matched_names)
+
         sql += " ORDER BY updated_at DESC LIMIT ?"
         params.append(limit)
 
         results: list[AnalyzedRepo] = []
-        q_lower = query.strip().lower()
-        lang_lower = language.strip().lower()
+        q_lower = q_clean.lower()
 
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
@@ -266,20 +495,16 @@ class Database:
                     repo = RepoMetadata.model_validate_json(row["metadata_json"])
                     health = HealthReport.model_validate_json(row["health_json"])
                     analysis = RepoAnalysis.model_validate_json(row["latest_analysis_json"])
+                    user_note = row["user_note"] or ""
+                    user_tags = json.loads(row["user_tags_json"] or "[]")
 
                     if lang_lower and repo.language.lower() != lang_lower:
                         continue
-                    if q_lower:
-                        haystack = " ".join(
-                            [
-                                repo.full_name,
-                                repo.description,
-                                " ".join(repo.topics),
-                                analysis.one_liner,
-                                analysis.match_summary,
-                                " ".join(analysis.core_features),
-                                row["latest_requirement"] or "",
-                            ]
+                    if tag_lower and not any(t.lower() == tag_lower for t in user_tags):
+                        continue
+                    if q_lower and matched_names is None:
+                        haystack = self._compose_fts_blob(
+                            repo, analysis, row["latest_requirement"] or "", user_note, user_tags
                         ).lower()
                         if q_lower not in haystack:
                             continue
@@ -292,8 +517,14 @@ class Database:
                             requirement=row["latest_requirement"] or "",
                             analyzed_at=row["updated_at"],
                             bookmarked=bool(row["bookmarked"]),
+                            user_note=user_note,
+                            user_tags=user_tags,
                         )
                     )
+
+        if matched_names is not None:
+            order_map = {name: i for i, name in enumerate(matched_names)}
+            results.sort(key=lambda r: order_map.get(r.repo.full_name, 9999))
         return results
 
     async def set_bookmark(self, full_name: str, bookmarked: bool) -> bool:
@@ -305,12 +536,57 @@ class Database:
             await db.commit()
             return cur.rowcount > 0
 
+    async def update_notes_and_tags(
+        self,
+        full_name: str,
+        *,
+        user_note: str,
+        user_tags: list[str],
+    ) -> bool:
+        cleaned_tags = [t.strip()[:24] for t in user_tags if t.strip()][:12]
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cur = await db.execute(
+                """
+                UPDATE repositories
+                SET user_note = ?, user_tags_json = ?, updated_at = ?
+                WHERE LOWER(full_name) = LOWER(?)
+                """,
+                (user_note.strip(), json.dumps(cleaned_tags, ensure_ascii=False), utc_now_iso(), full_name),
+            )
+            if cur.rowcount == 0:
+                return False
+
+            async with db.execute(
+                "SELECT full_name, metadata_json, latest_analysis_json, latest_requirement FROM repositories WHERE LOWER(full_name) = LOWER(?)",
+                (full_name,),
+            ) as c2:
+                row = await c2.fetchone()
+                if row and row["latest_analysis_json"]:
+                    repo = RepoMetadata.model_validate_json(row["metadata_json"])
+                    analysis = RepoAnalysis.model_validate_json(row["latest_analysis_json"])
+                    blob = self._compose_fts_blob(
+                        repo, analysis, row["latest_requirement"] or "", user_note.strip(), cleaned_tags
+                    )
+                    await self._sync_fts_row(db, row["full_name"], blob)
+            await db.commit()
+            return True
+
     async def delete_repository(self, full_name: str) -> bool:
         async with aiosqlite.connect(self.db_path) as db:
             cur = await db.execute(
                 "DELETE FROM repositories WHERE LOWER(full_name) = LOWER(?)",
                 (full_name,),
             )
+            await db.execute(
+                "DELETE FROM repo_analyses_history WHERE LOWER(full_name) = LOWER(?)",
+                (full_name,),
+            )
+            if self._fts_enabled:
+                await db.execute(
+                    "DELETE FROM repositories_fts WHERE LOWER(full_name) = LOWER(?)",
+                    (full_name,),
+                )
             await db.commit()
             return cur.rowcount > 0
 
@@ -380,11 +656,12 @@ class Database:
                     return None
                 raw_results = json.loads(row["results_json"])
                 results = [AnalyzedRepo.model_validate(item) for item in raw_results]
-                # Refresh bookmark flags from repositories table
                 for item in results:
                     cached = await self.get_cached_repo(item.repo.full_name)
                     if cached:
                         item.bookmarked = cached[3]
+                        item.user_note = cached[5]
+                        item.user_tags = cached[6]
                 return {
                     "id": row["id"],
                     "requirement": row["requirement"],

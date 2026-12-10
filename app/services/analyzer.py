@@ -10,6 +10,7 @@ from app.models import (
     ArchitectureSummary,
     HealthReport,
     RepoAnalysis,
+    RepoAskResponse,
     RepoMetadata,
     ReusableModule,
     RuntimeConfig,
@@ -144,7 +145,6 @@ def _extract_readme_features(readme: str, description: str) -> list[str]:
                 break
 
     if len(features) < 3:
-        # Fallback: extract top-level bullet items or H2 headings
         for line in lines[:120]:
             stripped = line.strip()
             if re.match(r"^[-*]\s+\*\*[^*]+\*\*", stripped):
@@ -229,6 +229,8 @@ def analyze_repo_heuristic(
     repo: RepoMetadata,
     health: HealthReport,
     requirement: str,
+    *,
+    fallback_reason: str = "",
 ) -> RepoAnalysis:
     """Deterministic local analyzer that works with zero LLM API keys."""
     req_keywords = extract_keywords_fallback(requirement)
@@ -247,7 +249,6 @@ def analyze_repo_heuristic(
     else:
         coverage = 0.55
 
-    # Combine lexical relevance with objective project health
     raw_score = int(42 + min(1.0, coverage) * 38 + (health.total_score / 100.0) * 18)
     if repo.is_archived:
         raw_score -= 15
@@ -266,7 +267,6 @@ def analyze_repo_heuristic(
     features = _extract_readme_features(repo.readme_excerpt, repo.description)
     architecture = _infer_architecture(repo, tech_stack)
 
-    # Identify reusable modules from repository tree
     reusable_modules: list[ReusableModule] = []
     seen_names: set[str] = set()
     for path in repo.tree_paths:
@@ -310,20 +310,57 @@ def analyze_repo_heuristic(
     )
 
     risks = list(health.warnings)
-    if not risks:
-        risks.append("当前为本地规则分析模式，建议在右上角配置 LLM API Key 以获得更深入的业务代码级拆解。")
+    if fallback_reason:
+        risks.insert(0, fallback_reason)
+    elif not risks:
+        risks.append("当前为本地规则分析模式，可在右上角配置 LLM API Key 开启更深入的代码级与业务拆解。")
 
     return RepoAnalysis(
         analysis_mode="heuristic",
         match_score=match_score,
         reference_type=ref_type,
-        one_liner=one_liner[:160],
+        one_liner=one_liner,
         match_summary=match_summary,
         core_features=features,
         reusable_modules=reusable_modules,
         architecture=architecture,
-        adoption_risks=risks[:4],
+        adoption_risks=risks[:5],
+        fallback_reason=fallback_reason,
     )
+
+
+async def test_llm_connection(config: RuntimeConfig) -> tuple[bool | None, str]:
+    """Send a minimal chat completion ping to verify OpenAI-compatible LLM connectivity."""
+    if not (config.llm_api_key.strip() and config.llm_api_base.strip()):
+        return None, "未填写 LLM API Key，当前将使用内置本地规则引擎。"
+
+    endpoint = config.llm_api_base.rstrip("/") + "/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {config.llm_api_key.strip()}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": config.llm_model.strip() or "gpt-4o-mini",
+        "max_tokens": 12,
+        "temperature": 0,
+        "messages": [{"role": "user", "content": "Reply with OK"}],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=18.0) as client:
+            resp = await client.post(endpoint, headers=headers, json=payload)
+            if resp.status_code == 401:
+                return False, "LLM 鉴权失败（HTTP 401），请检查 API Key 是否正确。"
+            if resp.status_code == 404:
+                return False, f"接口或模型不存在（HTTP 404），请检查 Base URL 与模型名「{config.llm_model}」。"
+            resp.raise_for_status()
+            data = resp.json()
+            reply = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+            return True, f"LLM 连接成功（模型 {config.llm_model}，返回：{reply[:24] or 'OK'}）"
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text[:140].strip()
+        return False, f"LLM 接口报错 HTTP {exc.response.status_code}：{detail}"
+    except Exception as exc:
+        return False, f"无法连接 LLM 接口：{exc}"
 
 
 async def analyze_repository(
@@ -340,7 +377,7 @@ async def analyze_repository(
     manifests_snippet = "\n\n".join(
         f"### {fname}\n{content[:1200]}" for fname, content in list(repo.manifests.items())[:2]
     )
-    tree_snippet = "\n".join(repo.tree_paths[:90])
+    tree_snippet = "\n".join(repo.tree_paths[:110])
 
     system_prompt = """你是一位资深系统架构师与开源技术选型专家。
 请根据用户的真实业务/技术需求，深入分析这个 GitHub 开源仓库，判断它能否直接满足需求，或者有哪些具体功能、业务模块、架构设计可供参考复用。
@@ -408,6 +445,7 @@ async def analyze_repository(
         ],
     }
 
+    fallback_reason = ""
     try:
         async with httpx.AsyncClient(timeout=45.0) as client:
             resp = await client.post(endpoint, headers=headers, json=payload)
@@ -417,10 +455,133 @@ async def analyze_repository(
             parsed = _extract_json(content)
             if isinstance(parsed, dict):
                 return _coerce_llm_analysis(parsed, repo, health, requirement)
-    except Exception:
-        pass
+            fallback_reason = "LLM 未返回有效 JSON 结构，已降级为本地规则分析"
+    except httpx.HTTPStatusError as exc:
+        fallback_reason = f"LLM 接口返回 HTTP {exc.response.status_code}，已自动降级为本地规则分析"
+    except httpx.TimeoutException:
+        fallback_reason = "LLM 请求超时，已自动降级为本地规则分析"
+    except Exception as exc:
+        fallback_reason = f"LLM 调用异常（{type(exc).__name__}），已自动降级为本地规则分析"
 
-    return analyze_repo_heuristic(repo, health, requirement)
+    return analyze_repo_heuristic(repo, health, requirement, fallback_reason=fallback_reason)
+
+
+async def answer_repo_question(
+    repo: RepoMetadata,
+    health: HealthReport,
+    analysis: RepoAnalysis,
+    question: str,
+    file_snippets: dict[str, str],
+    config: RuntimeConfig,
+) -> RepoAskResponse:
+    """Answer a deep follow-up question about a repository using metadata, README, and fetched source files."""
+    referenced = list(file_snippets.keys())
+
+    if config.llm_api_key.strip() and config.llm_api_base.strip():
+        files_block = "\n\n".join(
+            f"### 源码文件：{path}\n```\n{content[:4500]}\n```"
+            for path, content in file_snippets.items()
+        )
+        system_prompt = (
+            "你是一位资深系统架构师，正在帮开发者深入解读一个 GitHub 开源项目以便借鉴其业务模块或做二次开发。"
+            "请结合仓库结构、README 以及用户选中的源码文件内容，用清晰、务实的中文直接回答问题。"
+            "回答时尽量引用具体的文件路径、模块边界和落地建议，避免空泛套话。"
+        )
+        user_prompt = f"""【目标仓库】{repo.full_name}（{repo.description}）
+【技术栈】{', '.join(analysis.architecture.tech_stack)}
+【架构模式】{analysis.architecture.pattern}
+【健康度】{health.total_score}/100（协议：{health.license_type}）
+
+【目录树（节选）】
+{chr(10).join(repo.tree_paths[:100])}
+
+【README（节选）】
+{repo.readme_excerpt[:4000]}
+
+{files_block}
+
+【开发者追问】
+{question}
+"""
+        endpoint = config.llm_api_base.rstrip("/") + "/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {config.llm_api_key.strip()}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": config.llm_model.strip() or "gpt-4o-mini",
+            "temperature": 0.25,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                resp = await client.post(endpoint, headers=headers, json=payload)
+                resp.raise_for_status()
+                answer_text = resp.json()["choices"][0]["message"]["content"].strip()
+                if answer_text:
+                    return RepoAskResponse(
+                        full_name=repo.full_name,
+                        question=question,
+                        answer=answer_text,
+                        referenced_files=referenced,
+                        analysis_mode="llm",
+                    )
+            fallback_reason = "LLM 返回内容为空，已切回本地结构化检索回答"
+        except httpx.HTTPStatusError as exc:
+            fallback_reason = f"LLM 调用失败（HTTP {exc.response.status_code}），已切回本地结构化检索回答"
+        except Exception as exc:
+            fallback_reason = f"LLM 连接异常（{type(exc).__name__}），已切回本地结构化检索回答"
+    else:
+        fallback_reason = ""
+
+    # Heuristic structured Q&A fallback
+    q_terms = extract_keywords_fallback(question)
+    matching_paths = [
+        p for p in repo.tree_paths if any(t in p.lower() for t in q_terms)
+    ][:8]
+
+    snippet_hits: list[str] = []
+    for path, content in file_snippets.items():
+        lines = content.splitlines()
+        matched_lines = [
+            f"L{idx + 1}: {line.strip()}"
+            for idx, line in enumerate(lines)
+            if any(t in line.lower() for t in q_terms) and line.strip()
+        ][:4]
+        if matched_lines:
+            snippet_hits.append(f"- `{path}` 命中线索：\n  " + "\n  ".join(matched_lines))
+        else:
+            snippet_hits.append(f"- 已读取 `{path}`（共 {len(lines)} 行），建议配置 LLM API Key 后获取逐行架构解读。")
+
+    answer_parts = [
+        f"基于本地规则引擎对 **{repo.full_name}** 的结构化检索结果：",
+        f"- **架构与技术栈**：{analysis.architecture.pattern}（{', '.join(analysis.architecture.tech_stack[:6]) or '未知'}）",
+    ]
+    if matching_paths:
+        answer_parts.append("- **与你问题最相关的目录/文件**：" + "、".join(f"`{p}`" for p in matching_paths))
+    if snippet_hits:
+        answer_parts.append("- **选中源码分析**：\n" + "\n".join(snippet_hits))
+    else:
+        modules_hint = "；".join(
+            f"{m.name}（{m.path_hint or '核心目录'}：{m.how_to_reference}）"
+            for m in analysis.reusable_modules[:3]
+        )
+        answer_parts.append(f"- **建议优先阅读的模块**：{modules_hint}")
+    answer_parts.append(
+        "- **提示**：当前处于本地规则模式。你可以在「技术栈与架构」标签中点选核心源码文件并配置 LLM Key，即可获得结合真实代码的深度回答。"
+    )
+
+    return RepoAskResponse(
+        full_name=repo.full_name,
+        question=question,
+        answer="\n".join(answer_parts),
+        referenced_files=referenced,
+        analysis_mode="heuristic",
+        fallback_reason=fallback_reason,
+    )
 
 
 def _coerce_llm_analysis(
@@ -468,10 +629,11 @@ def _coerce_llm_analysis(
         analysis_mode="llm",
         match_score=match_score,
         reference_type=ref_type,
-        one_liner=str(parsed.get("one_liner") or fallback.one_liner)[:180],
+        one_liner=_truncate_text(str(parsed.get("one_liner") or fallback.one_liner), 160),
         match_summary=str(parsed.get("match_summary") or fallback.match_summary),
         core_features=[str(x) for x in (parsed.get("core_features") or fallback.core_features)][:8],
         reusable_modules=modules[:6],
         architecture=architecture,
         adoption_risks=[str(x) for x in (parsed.get("adoption_risks") or fallback.adoption_risks)][:6],
+        fallback_reason="",
     )

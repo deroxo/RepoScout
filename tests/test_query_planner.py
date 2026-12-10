@@ -1,4 +1,7 @@
-from app.services.github_crawler import parse_repo_identifier
+from datetime import datetime, timedelta, timezone
+
+from app.database import is_cache_fresh
+from app.services.github_crawler import is_non_engineering_repo, parse_repo_identifier
 from app.services.query_planner import build_fallback_queries, extract_keywords_fallback
 
 
@@ -23,3 +26,24 @@ def test_parse_repo_identifier_variants():
     assert parse_repo_identifier("https://github.com/owner/repo.git") == "owner/repo"
     assert parse_repo_identifier("https://github.com/owner/repo/tree/main/src") == "owner/repo"
     assert parse_repo_identifier("not-a-repo") is None
+
+
+def test_non_engineering_repo_filter():
+    assert is_non_engineering_repo(
+        {"name": "awesome-rag", "description": "A curated list of RAG tools", "language": "Markdown", "topics": ["awesome"]}
+    ) is True
+    assert is_non_engineering_repo(
+        {"name": "llm-interview-questions", "description": "面试题合集", "language": None, "topics": []}
+    ) is True
+    assert is_non_engineering_repo(
+        {"name": "ragflow", "description": "Open-source RAG engine based on deep document understanding", "language": "Python", "topics": ["rag", "llm"]}
+    ) is False
+
+
+def test_cache_ttl_freshness():
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(hours=2)).isoformat()
+    stale = (now - timedelta(hours=30)).isoformat()
+    assert is_cache_fresh(recent, 24) is True
+    assert is_cache_fresh(stale, 24) is False
+    assert is_cache_fresh(recent, 0) is False
