@@ -16,7 +16,15 @@ RepoScout 是一个基于 **Python (FastAPI + 异步爬虫 + SQLite FTS5)** 与�
 - **客观健康度评分体系（0–100）**：从开发活跃度、社区影响力、工程维护质量（测试 / CI / Docker / Issue 比例）和开源合规治理（MIT/Apache vs GPL/AGPL 商用友好度）透明打分。
 - **本地项目库（SQLite FTS5）& 横向对比矩阵**：支持多词全文检索、调研状态标签（`待验证` / `核心复用` / `架构参考` / `已选用`）、个人调研笔记、多视角历史评估记录、2–5 项目横向对比矩阵，以及单项目 Markdown、对比报告 Markdown 与整批结果 CSV / JSON / 汇总 Markdown 导出。
 
-## 快速开始
+## 云端一键在线运行（无需本地下载）
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/deroxo/test)
+
+1. 点击上方按钮（或在仓库页面点击 **Code → Codespaces → Create codespace on main**）；
+2. 等待环境初始化完成（约 30–60 秒），系统会自动安装依赖、启动 `RepoScout`（端口 `8000`）并自动弹出浏览器预览页面；
+3. Codespaces 默认注入 `GITHUB_TOKEN`，无需手动申请即可获得高额 GitHub API 配额；如需深度 AI 拆解，可在页面右上角「**引擎配置**」填入任意 OpenAI 兼容 API Key。
+
+## 本地快速开始
 
 ### 1. 安装依赖
 
