@@ -1,0 +1,1154 @@
+(() => {
+  const state = {
+    view: "discover",
+    inputMode: "requirement",
+    discoverResults: [],
+    currentRequirement: "",
+    libraryRepos: [],
+    selectedCompare: new Set(),
+    currentComparison: null,
+    activeDrawerRepo: null,
+    activeDrawerTab: "overview",
+    isStreaming: false,
+    config: null,
+  };
+
+  const PROVIDER_PRESETS = {
+    openai: { base: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+    deepseek: { base: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+    dashscope: { base: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+    openrouter: { base: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini" },
+    ollama: { base: "http://localhost:11434/v1", model: "qwen2.5:14b" },
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;")
+      .replaceAll("'", "&#39;");
+  }
+
+  function formatEmphasis(str) {
+    return escapeHtml(str).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  }
+
+  function formatStars(num) {
+    if (num >= 10000) return `${(num / 1000).toFixed(1)}k`;
+    if (num >= 1000) return `${(num / 1000).toFixed(1)}k`;
+    return String(num);
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("is-hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("is-hidden"), 2800);
+  }
+
+  function showError(msg) {
+    const el = $("error-banner");
+    if (!msg) {
+      el.classList.add("is-hidden");
+      el.textContent = "";
+      return;
+    }
+    el.textContent = msg;
+    el.classList.remove("is-hidden");
+  }
+
+  // ---- Navigation ----
+  function switchView(viewName) {
+    state.view = viewName;
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.view === viewName);
+    });
+    document.querySelectorAll(".view").forEach((sec) => {
+      sec.classList.toggle("is-active", sec.id === `view-${viewName}`);
+    });
+    if (viewName === "library") {
+      loadLibrary();
+    } else if (viewName === "compare") {
+      renderCompareSelection();
+      loadPastComparisons();
+    }
+  }
+
+  function switchInputMode(mode) {
+    state.inputMode = mode;
+    document.querySelectorAll(".mode-switch").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.inputMode === mode);
+    });
+    $("discover-form").classList.toggle("is-hidden", mode !== "requirement");
+    $("direct-form").classList.toggle("is-hidden", mode !== "direct");
+  }
+
+  // ---- Health & Settings ----
+  async function loadSystemStatus() {
+    try {
+      const resp = await fetch("/api/health");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      state.config = data.config;
+      const indicator = $("mode-indicator");
+      const label = $("mode-label");
+      if (data.config.analysis_mode === "llm") {
+        indicator.classList.add("is-llm");
+        label.textContent = `LLM 深度模式 (${data.config.llm_model})`;
+      } else {
+        indicator.classList.remove("is-llm");
+        label.textContent = "本地规则引擎（未配置 LLM）";
+      }
+
+      const rl = data.github_rate_limit || {};
+      const box = $("rate-limit-box");
+      if (rl.core_remaining !== null && rl.core_remaining !== undefined) {
+        box.innerHTML = `GitHub API 剩余额度：<strong>${rl.core_remaining} / ${rl.core_limit}</strong>（核心请求），搜索剩余 <strong>${rl.search_remaining ?? "-"} / ${rl.search_limit ?? "-"}</strong>`;
+      } else {
+        box.textContent = "暂无法获取 GitHub API 实时额度状态。";
+      }
+    } catch {
+      $("mode-label").textContent = "服务连接中";
+    }
+  }
+
+  async function openSettingsModal() {
+    $("settings-backdrop").classList.remove("is-hidden");
+    await loadSystemStatus();
+    try {
+      const resp = await fetch("/api/settings");
+      const cfg = await resp.json();
+      $("cfg-github-token").value = "";
+      $("cfg-llm-key").value = "";
+      $("cfg-llm-base").value = cfg.llm_api_base || "https://api.openai.com/v1";
+      $("cfg-llm-model").value = cfg.llm_model || "gpt-4o-mini";
+      $("hint-github-token").textContent = cfg.has_github_token
+        ? `当前已配置：${cfg.github_token_preview}（留空保持不变，输入 clear 清空）`
+        : "当前未配置 Token（匿名访问每小时限 60 次请求）";
+      $("hint-llm-key").textContent = cfg.has_llm_api_key
+        ? `当前已配置：${cfg.llm_api_key_preview}（留空保持不变，输入 clear 清空）`
+        : "当前未配置 LLM Key，系统将使用本地规则引擎进行分析";
+    } catch {
+      showToast("加载配置失败");
+    }
+  }
+
+  function closeSettingsModal() {
+    $("settings-backdrop").classList.add("is-hidden");
+  }
+
+  async function saveSettings(e) {
+    e.preventDefault();
+    const payload = {
+      llm_api_base: $("cfg-llm-base").value.trim(),
+      llm_model: $("cfg-llm-model").value.trim(),
+    };
+    const ghVal = $("cfg-github-token").value.trim();
+    if (ghVal) {
+      payload.github_token = ghVal.toLowerCase() === "clear" ? "" : ghVal;
+    }
+    const keyVal = $("cfg-llm-key").value.trim();
+    if (keyVal) {
+      payload.llm_api_key = keyVal.toLowerCase() === "clear" ? "" : keyVal;
+    }
+
+    const btn = $("settings-save");
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok) throw new Error("保存失败");
+      await loadSystemStatus();
+      closeSettingsModal();
+      showToast("配置已保存生效");
+    } catch (err) {
+      showToast(err.message || "保存配置出错");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // ---- Sessions History ----
+  async function loadRecentSessions() {
+    try {
+      const resp = await fetch("/api/sessions?limit=6");
+      if (!resp.ok) return;
+      const sessions = await resp.json();
+      const strip = $("history-strip");
+      const list = $("history-list");
+      if (!sessions.length) {
+        strip.classList.add("is-hidden");
+        return;
+      }
+      strip.classList.remove("is-hidden");
+      list.innerHTML = sessions
+        .map(
+          (s) =>
+            `<button type="button" class="history-pill" data-session-id="${escapeHtml(s.id)}" title="${escapeHtml(s.requirement)}">${escapeHtml(s.requirement)} (${s.repo_count})</button>`
+        )
+        .join("");
+
+      list.querySelectorAll(".history-pill").forEach((btn) => {
+        btn.addEventListener("click", () => loadSessionDetail(btn.dataset.sessionId));
+      });
+    } catch {
+      // Ignore quietly
+    }
+  }
+
+  async function loadSessionDetail(sessionId) {
+    showError("");
+    try {
+      const resp = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+      if (!resp.ok) throw new Error("加载历史会话失败");
+      const data = await resp.json();
+      state.currentRequirement = data.requirement;
+      state.discoverResults = data.results || [];
+      $("requirement-input").value = data.requirement;
+      renderQueries(data.planned_queries || []);
+      $("progress-panel").classList.add("is-hidden");
+      renderDiscoverResults();
+      showToast(`已载入历史调研：${state.discoverResults.length} 个项目`);
+    } catch (err) {
+      showError(err.message);
+    }
+  }
+
+  // ---- Streaming Discovery ----
+  function renderQueries(queries) {
+    const bar = $("queries-bar");
+    const tags = $("queries-tags");
+    if (!queries || !queries.length) {
+      bar.classList.add("is-hidden");
+      return;
+    }
+    bar.classList.remove("is-hidden");
+    tags.innerHTML = queries.map((q) => `<span class="query-tag">${escapeHtml(q)}</span>`).join("");
+  }
+
+  async function handleDiscoverSubmit(e) {
+    e.preventDefault();
+    if (state.isStreaming) return;
+    const requirement = $("requirement-input").value.trim();
+    if (requirement.length < 2) {
+      showError("请先输入你的需求或想寻找的开源项目方向。");
+      return;
+    }
+
+    showError("");
+    state.isStreaming = true;
+    state.discoverResults = [];
+    state.currentRequirement = requirement;
+
+    const btn = $("btn-start-discover");
+    btn.disabled = true;
+    btn.textContent = "正在爬取分析...";
+
+    $("progress-panel").classList.remove("is-hidden");
+    $("progress-spinner").classList.remove("is-hidden");
+    $("progress-message").textContent = "正在拆解需求并规划检索策略...";
+    $("progress-counter").textContent = "";
+    $("progress-fill").style.width = "10%";
+    $("queries-bar").classList.add("is-hidden");
+    $("results-section").classList.add("is-hidden");
+    $("results-grid").innerHTML = "";
+
+    const payload = {
+      requirement,
+      language: $("filter-language").value || null,
+      min_stars: Number($("filter-min-stars").value || 0),
+      limit: Number($("filter-limit").value || 6),
+      sort_by: $("filter-sort").value || "best-match",
+      include_archived: false,
+      use_cache: true,
+    };
+
+    try {
+      const resp = await fetch("/api/discover/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!resp.ok || !resp.body) {
+        const text = await resp.text();
+        throw new Error(text || "请求失败");
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const chunks = buffer.split("\n\n");
+        buffer = chunks.pop() || "";
+
+        for (const chunk of chunks) {
+          const lines = chunk.split("\n");
+          let eventName = "message";
+          let dataStr = "";
+          for (const line of lines) {
+            if (line.startsWith("event:")) eventName = line.slice(6).trim();
+            if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          let evtData;
+          try {
+            evtData = JSON.parse(dataStr);
+          } catch {
+            continue;
+          }
+          handleStreamEvent(eventName, evtData);
+        }
+      }
+    } catch (err) {
+      showError(err.message || "爬取分析连接中断");
+    } finally {
+      state.isStreaming = false;
+      btn.disabled = false;
+      btn.textContent = "开始爬取与分析";
+      $("progress-spinner").classList.add("is-hidden");
+      loadRecentSessions();
+      refreshLibraryCount();
+    }
+  }
+
+  function handleStreamEvent(eventName, data) {
+    if (eventName === "stage") {
+      $("progress-message").textContent = data.message || "处理中...";
+      if (data.step === "crawling") {
+        $("progress-fill").style.width = "25%";
+        $("progress-counter").textContent = `0 / ${data.total}`;
+      }
+    } else if (eventName === "queries") {
+      $("progress-message").textContent = data.message;
+      $("progress-fill").style.width = "18%";
+      renderQueries(data.queries || []);
+    } else if (eventName === "repo_result") {
+      state.discoverResults.push(data.item);
+      const pct = Math.min(95, Math.round(25 + (data.completed / Math.max(1, data.total)) * 70));
+      $("progress-fill").style.width = `${pct}%`;
+      $("progress-counter").textContent = `${data.completed} / ${data.total}`;
+      $("progress-message").textContent = `已解析 ${data.item.repo.full_name}（匹配度 ${data.item.analysis.match_score}）`;
+      renderDiscoverResults();
+    } else if (eventName === "warning") {
+      $("progress-counter").textContent = `${data.completed} / ${data.total}`;
+    } else if (eventName === "done") {
+      $("progress-fill").style.width = "100%";
+      $("progress-message").textContent = data.message || "分析完成";
+      $("progress-spinner").classList.add("is-hidden");
+      if (!state.discoverResults.length) {
+        showError(data.message || "未找到符合条件的仓库。");
+      } else {
+        renderDiscoverResults();
+      }
+    } else if (eventName === "error") {
+      showError(data.message || "发生未知错误");
+      $("progress-panel").classList.add("is-hidden");
+    }
+  }
+
+  // ---- Direct Repo URL Analysis ----
+  async function handleDirectSubmit(e) {
+    e.preventDefault();
+    const raw = $("direct-repos-input").value.trim();
+    const repos = raw
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!repos.length) {
+      showError("请输入至少一个 GitHub 仓库地址或 owner/repo。");
+      return;
+    }
+
+    showError("");
+    const btn = $("btn-start-direct");
+    btn.disabled = true;
+    btn.textContent = "分析中...";
+    $("progress-panel").classList.remove("is-hidden");
+    $("progress-spinner").classList.remove("is-hidden");
+    $("progress-message").textContent = `正在抓取并分析 ${repos.length} 个指定 GitHub 仓库...`;
+    $("progress-fill").style.width = "45%";
+    $("queries-bar").classList.add("is-hidden");
+
+    const requirement =
+      $("direct-requirement-input").value.trim() ||
+      "全面评估该开源项目的核心功能、可复用业务模块与架构设计";
+
+    try {
+      const resp = await fetch("/api/analyze-urls", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          repos,
+          requirement,
+          force_refresh: $("direct-force-refresh").checked,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data.detail || "指定仓库分析失败");
+      }
+      state.currentRequirement = requirement;
+      state.discoverResults = data;
+      $("progress-fill").style.width = "100%";
+      $("progress-message").textContent = `已完成 ${data.length} 个指定项目的深度分析`;
+      $("progress-spinner").classList.add("is-hidden");
+      renderDiscoverResults();
+      refreshLibraryCount();
+    } catch (err) {
+      showError(err.message);
+      $("progress-panel").classList.add("is-hidden");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "立即分析指定项目";
+    }
+  }
+
+  // ---- Repo Cards Rendering ----
+  function sortRepos(list, sortKey) {
+    const copy = [...list];
+    if (sortKey === "health") {
+      copy.sort((a, b) => b.health.total_score - a.health.total_score || b.analysis.match_score - a.analysis.match_score);
+    } else if (sortKey === "stars") {
+      copy.sort((a, b) => b.repo.stars - a.repo.stars);
+    } else {
+      copy.sort((a, b) => b.analysis.match_score - a.analysis.match_score || b.health.total_score - a.health.total_score);
+    }
+    return copy;
+  }
+
+  function renderDiscoverResults() {
+    const section = $("results-section");
+    const grid = $("results-grid");
+    if (!state.discoverResults.length) {
+      section.classList.add("is-hidden");
+      return;
+    }
+    section.classList.remove("is-hidden");
+    const sortKey = $("results-sort-select").value;
+    const sorted = sortRepos(state.discoverResults, sortKey);
+    $("results-subtitle").textContent = `共 ${sorted.length} 个项目 · 围绕「${state.currentRequirement.slice(0, 52)}${state.currentRequirement.length > 52 ? "..." : ""}」评估`;
+    grid.innerHTML = sorted.map((item) => createRepoCardHtml(item, false)).join("");
+    bindCardEvents(grid, sorted);
+  }
+
+  function createRepoCardHtml(item, showDelete) {
+    const r = item.repo;
+    const h = item.health;
+    const a = item.analysis;
+    const isSelected = state.selectedCompare.has(r.full_name);
+
+    const scoreClass = a.match_score >= 78 ? "score-high" : a.match_score >= 60 ? "score-mid" : "score-low";
+    const healthClass =
+      h.grade === "优秀" || h.grade === "良好"
+        ? "badge-health-good"
+        : h.grade === "一般"
+          ? "badge-health-mid"
+          : "badge-health-bad";
+
+    const modulesHtml = (a.reusable_modules || [])
+      .slice(0, 2)
+      .map(
+        (m) =>
+          `<li><strong>${escapeHtml(m.name)}</strong>${m.path_hint ? ` <code>${escapeHtml(m.path_hint)}</code>` : ""} — ${escapeHtml(m.business_scenario)}</li>`
+      )
+      .join("");
+
+    const stackTags = (a.architecture.tech_stack || [])
+      .slice(0, 4)
+      .map((t) => `<span class="badge">${escapeHtml(t)}</span>`)
+      .join("");
+
+    const pushedText = h.days_since_push !== null ? `${h.days_since_push}天前更新` : "近期";
+
+    return `
+      <article class="repo-card ${isSelected ? "is-selected" : ""}" data-full-name="${escapeHtml(r.full_name)}">
+        <div class="card-top">
+          <div class="repo-identity">
+            <div class="repo-title-row">
+              <a class="repo-name" href="${escapeHtml(r.html_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(r.full_name)}</a>
+            </div>
+            <p class="repo-oneliner">${escapeHtml(a.one_liner)}</p>
+          </div>
+          <div class="score-badge ${scoreClass}" title="与当前需求的匹配度评分">
+            <span class="score-num">${a.match_score}</span>
+            <span class="score-label">匹配度</span>
+          </div>
+        </div>
+
+        <div class="badges-row">
+          <span class="badge badge-ref">${escapeHtml(a.reference_type)}</span>
+          <span class="badge ${healthClass}">健康度 ${h.total_score} · ${escapeHtml(h.grade)}</span>
+          ${stackTags}
+        </div>
+
+        <p class="card-summary">${escapeHtml(a.match_summary)}</p>
+
+        ${
+          modulesHtml
+            ? `<div class="modules-preview">
+                <div class="modules-preview-title">可借鉴模块亮点</div>
+                <ul>${modulesHtml}</ul>
+              </div>`
+            : ""
+        }
+
+        <div class="meta-row">
+          <span>★ ${formatStars(r.stars)}</span>
+          <span>Forks ${formatStars(r.forks)}</span>
+          <span>${escapeHtml(h.license_type)}</span>
+          <span>${escapeHtml(pushedText)}</span>
+        </div>
+
+        <div class="card-footer">
+          <div class="card-footer-left">
+            <label class="checkbox-inline">
+              <input type="checkbox" class="js-compare-toggle" data-repo="${escapeHtml(r.full_name)}" ${isSelected ? "checked" : ""} />
+              <span>对比</span>
+            </label>
+            <button type="button" class="btn btn-ghost btn-sm js-bookmark-btn" data-repo="${escapeHtml(r.full_name)}" data-bookmarked="${item.bookmarked ? "1" : "0"}">
+              ${item.bookmarked ? "★ 已收藏" : "☆ 收藏"}
+            </button>
+            ${
+              showDelete
+                ? `<button type="button" class="btn btn-ghost btn-sm js-delete-btn" data-repo="${escapeHtml(r.full_name)}">移除</button>`
+                : ""
+            }
+          </div>
+          <div class="card-footer-right">
+            <button type="button" class="btn btn-secondary btn-sm js-open-drawer" data-repo="${escapeHtml(r.full_name)}">深度报告</button>
+          </div>
+        </div>
+      </article>
+    `;
+  }
+
+  function bindCardEvents(container, items) {
+    const byName = new Map(items.map((it) => [it.repo.full_name, it]));
+
+    container.querySelectorAll(".js-open-drawer").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const item = byName.get(btn.dataset.repo);
+        if (item) openDrawer(item);
+      });
+    });
+
+    container.querySelectorAll(".js-compare-toggle").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        toggleCompareSelection(cb.dataset.repo, cb.checked);
+      });
+    });
+
+    container.querySelectorAll(".js-bookmark-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const fullName = btn.dataset.repo;
+        const nextVal = btn.dataset.bookmarked !== "1";
+        await toggleBookmark(fullName, nextVal);
+      });
+    });
+
+    container.querySelectorAll(".js-delete-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const fullName = btn.dataset.repo;
+        const resp = await fetch(`/api/repos/${encodeRepoPath(fullName)}`, { method: "DELETE" });
+        if (resp.ok) {
+          state.selectedCompare.delete(fullName);
+          updateCompareTray();
+          loadLibrary();
+          showToast(`已移除 ${fullName}`);
+        }
+      });
+    });
+  }
+
+  function encodeRepoPath(fullName) {
+    const [owner, repo] = fullName.split("/");
+    return `${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
+  }
+
+  async function toggleBookmark(fullName, bookmarked) {
+    const resp = await fetch(`/api/repos/${encodeRepoPath(fullName)}/bookmark`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ bookmarked }),
+    });
+    if (!resp.ok) {
+      showToast("更新收藏状态失败");
+      return;
+    }
+    for (const list of [state.discoverResults, state.libraryRepos]) {
+      const found = list.find((it) => it.repo.full_name === fullName);
+      if (found) found.bookmarked = bookmarked;
+    }
+    if (state.activeDrawerRepo && state.activeDrawerRepo.repo.full_name === fullName) {
+      state.activeDrawerRepo.bookmarked = bookmarked;
+      $("drawer-btn-bookmark").textContent = bookmarked ? "★ 已收藏" : "☆ 收藏";
+    }
+    renderDiscoverResults();
+    if (state.view === "library") loadLibrary();
+    showToast(bookmarked ? `已收藏 ${fullName}` : `已取消收藏 ${fullName}`);
+  }
+
+  // ---- Library View ----
+  async function refreshLibraryCount() {
+    try {
+      const resp = await fetch("/api/repos?limit=200");
+      if (!resp.ok) return;
+      const items = await resp.json();
+      $("library-count").textContent = String(items.length);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function loadLibrary() {
+    const q = $("library-search").value.trim();
+    const lang = $("library-lang-filter").value;
+    const bookmarkedOnly = $("library-bookmarked-only").checked;
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (lang) params.set("language", lang);
+    if (bookmarkedOnly) params.set("bookmarked_only", "true");
+
+    try {
+      const resp = await fetch(`/api/repos?${params.toString()}`);
+      if (!resp.ok) return;
+      const items = await resp.json();
+      state.libraryRepos = items;
+      $("library-count").textContent = String(items.length);
+
+      const grid = $("library-grid");
+      const empty = $("library-empty");
+      if (!items.length) {
+        grid.innerHTML = "";
+        empty.classList.remove("is-hidden");
+        return;
+      }
+      empty.classList.add("is-hidden");
+      grid.innerHTML = items.map((item) => createRepoCardHtml(item, true)).join("");
+      bindCardEvents(grid, items);
+    } catch {
+      showToast("加载本地项目库失败");
+    }
+  }
+
+  // ---- Drawer Deep Dive ----
+  function openDrawer(item) {
+    state.activeDrawerRepo = item;
+    state.activeDrawerTab = "overview";
+    $("drawer-title").textContent = item.repo.full_name;
+    $("drawer-subtitle").textContent = item.analysis.one_liner;
+    $("drawer-link-github").href = item.repo.html_url;
+    $("drawer-btn-bookmark").textContent = item.bookmarked ? "★ 已收藏" : "☆ 收藏";
+    $("drawer-btn-compare").textContent = state.selectedCompare.has(item.repo.full_name) ? "移出对比" : "加入对比";
+
+    document.querySelectorAll(".drawer-tab").forEach((t) => {
+      t.classList.toggle("is-active", t.dataset.drawerTab === "overview");
+    });
+    renderDrawerBody();
+    $("drawer-backdrop").classList.remove("is-hidden");
+  }
+
+  function closeDrawer() {
+    $("drawer-backdrop").classList.add("is-hidden");
+    state.activeDrawerRepo = null;
+  }
+
+  function renderDrawerBody() {
+    const item = state.activeDrawerRepo;
+    if (!item) return;
+    const r = item.repo;
+    const h = item.health;
+    const a = item.analysis;
+    const body = $("drawer-body");
+
+    if (state.activeDrawerTab === "overview") {
+      const modulesHtml = (a.reusable_modules || [])
+        .map(
+          (m) => `
+            <div class="module-item">
+              <div class="module-item-head">
+                <strong>${escapeHtml(m.name)}</strong>
+                ${m.path_hint ? `<code>${escapeHtml(m.path_hint)}</code>` : ""}
+              </div>
+              <p><strong>业务场景：</strong>${escapeHtml(m.business_scenario)}</p>
+              <p><strong>借鉴方式：</strong>${escapeHtml(m.how_to_reference)}</p>
+            </div>
+          `
+        )
+        .join("");
+
+      body.innerHTML = `
+        <div class="badges-row">
+          <span class="badge badge-ref">匹配度 ${a.match_score}/100 · ${escapeHtml(a.reference_type)}</span>
+          <span class="badge badge-health-good">健康度 ${h.total_score}/100 (${escapeHtml(h.grade)})</span>
+          <span class="badge">分析引擎：${a.analysis_mode === "llm" ? "LLM 深度分析" : "本地规则引擎"}</span>
+        </div>
+
+        <div class="detail-block">
+          <h3>需求匹配结论</h3>
+          <p>${escapeHtml(a.match_summary)}</p>
+        </div>
+
+        <div class="detail-block">
+          <h3>可复用业务模块与借鉴建议</h3>
+          ${modulesHtml || "<p>暂无模块拆解信息。</p>"}
+        </div>
+
+        <div class="detail-block">
+          <h3>核心功能清单</h3>
+          <ul class="detail-list">
+            ${(a.core_features || []).map((f) => `<li>${escapeHtml(f)}</li>`).join("")}
+          </ul>
+        </div>
+
+        <div class="detail-block">
+          <h3>采用与二次开发风险提示</h3>
+          <ul class="detail-list">
+            ${(a.adoption_risks || []).map((rk) => `<li>${escapeHtml(rk)}</li>`).join("") || "<li>未发现明显阻断性风险。</li>"}
+          </ul>
+        </div>
+      `;
+    } else if (state.activeDrawerTab === "architecture") {
+      const arch = a.architecture;
+      const langEntries = Object.entries(r.languages || {});
+      const totalBytes = langEntries.reduce((acc, [, v]) => acc + v, 0) || 1;
+      const langText = langEntries
+        .slice(0, 6)
+        .map(([k, v]) => `${k} ${((v / totalBytes) * 100).toFixed(1)}%`)
+        .join(" · ");
+
+      body.innerHTML = `
+        <div class="detail-block">
+          <h3>系统架构模式</h3>
+          <p><strong>${escapeHtml(arch.pattern)}</strong></p>
+          ${langText ? `<p style="margin-top:6px;font-family:var(--font-mono);font-size:12px;">语言占比：${escapeHtml(langText)}</p>` : ""}
+        </div>
+
+        <div class="detail-block">
+          <h3>识别到的技术栈</h3>
+          <div class="badges-row">
+            ${(arch.tech_stack || []).map((t) => `<span class="badge">${escapeHtml(t)}</span>`).join("") || "<span class='badge'>未知</span>"}
+          </div>
+        </div>
+
+        <div class="detail-block">
+          <h3>关键入口与核心目录</h3>
+          ${
+            arch.entry_points.length
+              ? `<p style="margin-bottom:8px;"><strong>入口文件：</strong>${arch.entry_points.map((e) => `<code>${escapeHtml(e)}</code>`).join(" ")}</p>`
+              : ""
+          }
+          <ul class="detail-list">
+            ${(arch.key_directories || []).map((d) => `<li><code>${escapeHtml(d)}</code></li>`).join("") || "<li>未获取到顶层目录列表</li>"}
+          </ul>
+        </div>
+
+        <div class="detail-block">
+          <h3>架构优势与取舍</h3>
+          <ul class="detail-list">
+            ${(arch.strengths || []).map((s) => `<li><strong>优势：</strong>${escapeHtml(s)}</li>`).join("")}
+            ${(arch.tradeoffs || []).map((t) => `<li><strong>取舍：</strong>${escapeHtml(t)}</li>`).join("")}
+          </ul>
+        </div>
+
+        <div class="detail-block">
+          <h3>仓库目录树（前 2 层结构）</h3>
+          <pre class="tree-pre">${escapeHtml((r.tree_paths || []).join("\n") || "未抓取到目录树")}</pre>
+        </div>
+      `;
+    } else if (state.activeDrawerTab === "health") {
+      const sub = h.sub_scores;
+      const bars = [
+        { label: "开发活跃度", val: sub.activity },
+        { label: "社区影响力", val: sub.community },
+        { label: "工程与维护", val: sub.maintenance },
+        { label: "文档与合规治理", val: sub.governance },
+      ];
+      body.innerHTML = `
+        <div class="detail-block">
+          <h3>综合健康度：${h.total_score} / 100（${escapeHtml(h.grade)}）</h3>
+          <p>
+            Stars: <code>${r.stars.toLocaleString()}</code> ·
+            Forks: <code>${r.forks.toLocaleString()}</code> ·
+            Open Issues: <code>${r.open_issues}</code> ·
+            月均增星: <code>+${h.stars_per_month}</code> ·
+            近 30 天提交: <code>${r.recent_commits_30d}</code> ·
+            开源协议: <code>${escapeHtml(h.license_type)}</code>
+          </p>
+        </div>
+
+        <div class="health-bars">
+          ${bars
+            .map(
+              (b) => `
+                <div class="health-bar-item">
+                  <div class="health-bar-head">
+                    <span>${b.label}</span>
+                    <span>${b.val} / 25</span>
+                  </div>
+                  <div class="progress-track">
+                    <div class="progress-fill" style="width:${Math.round((b.val / 25) * 100)}%"></div>
+                  </div>
+                </div>
+              `
+            )
+            .join("")}
+        </div>
+
+        <div class="detail-block">
+          <h3>正向健康信号</h3>
+          <ul class="detail-list">
+            ${(h.signals || []).map((s) => `<li>${escapeHtml(s)}</li>`).join("") || "<li>暂无明显正向信号</li>"}
+          </ul>
+        </div>
+
+        <div class="detail-block">
+          <h3>风险与注意点</h3>
+          <ul class="detail-list">
+            ${(h.warnings || []).map((w) => `<li>${escapeHtml(w)}</li>`).join("") || "<li>未检测到明显维护或协议告警</li>"}
+          </ul>
+        </div>
+      `;
+    } else {
+      body.innerHTML = `
+        <div class="detail-block">
+          <h3>README 原文摘要（已截断前 12,000 字符）</h3>
+          <pre class="readme-pre">${escapeHtml(r.readme_excerpt || "该仓库未提供 README 或抓取为空。")}</pre>
+        </div>
+      `;
+    }
+  }
+
+  // ---- Compare Selection & Matrix ----
+  function toggleCompareSelection(fullName, checked) {
+    if (checked) {
+      if (state.selectedCompare.size >= 5) {
+        showToast("单次最多支持横向对比 5 个项目");
+        renderDiscoverResults();
+        if (state.view === "library") loadLibrary();
+        return;
+      }
+      state.selectedCompare.add(fullName);
+    } else {
+      state.selectedCompare.delete(fullName);
+    }
+    updateCompareTray();
+    renderCompareSelection();
+    syncCardSelectionStyles();
+  }
+
+  function syncCardSelectionStyles() {
+    document.querySelectorAll(".repo-card").forEach((card) => {
+      const name = card.dataset.fullName;
+      const selected = state.selectedCompare.has(name);
+      card.classList.toggle("is-selected", selected);
+      const cb = card.querySelector(".js-compare-toggle");
+      if (cb) cb.checked = selected;
+    });
+    if (state.activeDrawerRepo) {
+      $("drawer-btn-compare").textContent = state.selectedCompare.has(state.activeDrawerRepo.repo.full_name)
+        ? "移出对比"
+        : "加入对比";
+    }
+  }
+
+  function updateCompareTray() {
+    const count = state.selectedCompare.size;
+    $("compare-count").textContent = String(count);
+    const tray = $("compare-tray");
+    if (count === 0 || state.view === "compare") {
+      tray.classList.add("is-hidden");
+    } else {
+      tray.classList.remove("is-hidden");
+      $("tray-count-text").textContent = `已选择 ${count} 个对比项目`;
+      $("btn-tray-go").disabled = count < 2;
+    }
+  }
+
+  function renderCompareSelection() {
+    const chips = $("compare-selected-chips");
+    const names = Array.from(state.selectedCompare);
+    $("btn-run-compare").disabled = names.length < 2;
+
+    if (!names.length) {
+      chips.innerHTML = `<span style="font-size:12px;color:var(--ink-muted);">尚未选择项目。请在「需求探索」或「项目库」卡片左下角勾选“对比”。</span>`;
+      return;
+    }
+    chips.innerHTML = names
+      .map(
+        (n) =>
+          `<span class="selected-chip">${escapeHtml(n)} <button type="button" data-remove-compare="${escapeHtml(n)}" aria-label="移除">&times;</button></span>`
+      )
+      .join("");
+    chips.querySelectorAll("button[data-remove-compare]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        toggleCompareSelection(btn.dataset.removeCompare, false);
+      });
+    });
+  }
+
+  async function runComparison() {
+    const names = Array.from(state.selectedCompare);
+    if (names.length < 2) return;
+
+    const req = $("compare-requirement-input").value.trim() || state.currentRequirement || "";
+    $("compare-loading").classList.remove("is-hidden");
+    $("btn-run-compare").disabled = true;
+
+    try {
+      const resp = await fetch("/api/compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ repo_full_names: names, requirement: req }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.detail || "对比生成失败");
+      state.currentComparison = data;
+      renderComparisonReport(data);
+      loadPastComparisons();
+      showToast("横向对比矩阵已生成");
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      $("compare-loading").classList.add("is-hidden");
+      $("btn-run-compare").disabled = state.selectedCompare.size < 2;
+    }
+  }
+
+  function renderComparisonReport(report) {
+    state.currentComparison = report;
+    const container = $("compare-result");
+    container.classList.remove("is-hidden");
+    $("btn-export-compare-md").classList.remove("is-hidden");
+
+    const names = report.repo_full_names || [];
+    const bestForHtml = names
+      .map(
+        (n) => `
+          <div class="best-for-card">
+            <h4>${escapeHtml(n)}</h4>
+            <p>${escapeHtml((report.best_for && report.best_for[n]) || "-")}</p>
+          </div>
+        `
+      )
+      .join("");
+
+    const headCols = names.map((n) => `<th>${escapeHtml(n)}</th>`).join("");
+    const bodyRows = (report.matrix || [])
+      .map((row) => {
+        const tds = names.map((n) => `<td>${escapeHtml(row.values[n] || "-")}</td>`).join("");
+        return `<tr><th>${escapeHtml(row.dimension)}</th>${tds}</tr>`;
+      })
+      .join("");
+
+    container.innerHTML = `
+      <div class="recommendation-box">
+        <h3>综合选型与借鉴建议（${report.analysis_mode === "llm" ? "LLM 深度综合" : "结构化对比"}）</h3>
+        <p>${formatEmphasis(report.recommendation)}</p>
+      </div>
+
+      <div class="best-for-grid">${bestForHtml}</div>
+
+      <div class="matrix-wrap">
+        <table class="matrix-table">
+          <thead>
+            <tr>
+              <th>对比维度</th>
+              ${headCols}
+            </tr>
+          </thead>
+          <tbody>
+            ${bodyRows}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  async function loadPastComparisons() {
+    try {
+      const resp = await fetch("/api/comparisons?limit=8");
+      if (!resp.ok) return;
+      const items = await resp.json();
+      const sec = $("past-comparisons-section");
+      const list = $("past-comparisons-list");
+      if (!items.length) {
+        sec.classList.add("is-hidden");
+        return;
+      }
+      sec.classList.remove("is-hidden");
+      list.innerHTML = items
+        .map(
+          (c, idx) => `
+            <button type="button" class="history-card" data-cmp-idx="${idx}">
+              <div style="font-family:var(--font-mono);font-size:12px;font-weight:600;margin-bottom:5px;">
+                ${escapeHtml(c.repo_full_names.join(" vs "))}
+              </div>
+              <div style="font-size:12px;color:var(--ink-secondary);">
+                ${escapeHtml((c.requirement || "多项目综合对比").slice(0, 64))}
+              </div>
+            </button>
+          `
+        )
+        .join("");
+
+      list.querySelectorAll(".history-card").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const item = items[Number(btn.dataset.cmpIdx)];
+          if (item) renderComparisonReport(item);
+        });
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  async function exportCurrentComparisonMarkdown() {
+    if (!state.currentComparison) return;
+    const resp = await fetch("/api/compare/markdown", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(state.currentComparison),
+    });
+    if (!resp.ok) {
+      showToast("导出失败");
+      return;
+    }
+    const text = await resp.text();
+    downloadTextFile(`comparison_${state.currentComparison.id}.md`, text);
+  }
+
+  function downloadTextFile(filename, content) {
+    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  // ---- Wire Events ----
+  function init() {
+    $("brand-home").addEventListener("click", () => switchView("discover"));
+    document.querySelectorAll(".nav-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        switchView(btn.dataset.view);
+        updateCompareTray();
+      });
+    });
+
+    document.querySelectorAll(".mode-switch").forEach((btn) => {
+      btn.addEventListener("click", () => switchInputMode(btn.dataset.inputMode));
+    });
+
+    document.querySelectorAll(".preset-chip[data-preset]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        $("requirement-input").value = chip.dataset.preset;
+        $("requirement-input").focus();
+      });
+    });
+
+    document.querySelectorAll(".preset-chip[data-provider]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const p = PROVIDER_PRESETS[chip.dataset.provider];
+        if (p) {
+          $("cfg-llm-base").value = p.base;
+          $("cfg-llm-model").value = p.model;
+        }
+      });
+    });
+
+    $("discover-form").addEventListener("submit", handleDiscoverSubmit);
+    $("direct-form").addEventListener("submit", handleDirectSubmit);
+    $("results-sort-select").addEventListener("change", renderDiscoverResults);
+
+    // Library filters
+    $("library-search").addEventListener("input", () => loadLibrary());
+    $("library-lang-filter").addEventListener("change", () => loadLibrary());
+    $("library-bookmarked-only").addEventListener("change", () => loadLibrary());
+    $("btn-refresh-library").addEventListener("click", () => loadLibrary());
+
+    // Compare tray & view
+    $("btn-tray-clear").addEventListener("click", () => {
+      state.selectedCompare.clear();
+      updateCompareTray();
+      syncCardSelectionStyles();
+    });
+    $("btn-tray-go").addEventListener("click", () => {
+      switchView("compare");
+      updateCompareTray();
+      if (state.selectedCompare.size >= 2) {
+        runComparison();
+      }
+    });
+    $("btn-run-compare").addEventListener("click", runComparison);
+    $("btn-export-compare-md").addEventListener("click", exportCurrentComparisonMarkdown);
+
+    // Drawer
+    $("drawer-close").addEventListener("click", closeDrawer);
+    $("drawer-backdrop").addEventListener("click", (e) => {
+      if (e.target === $("drawer-backdrop")) closeDrawer();
+    });
+    document.querySelectorAll(".drawer-tab").forEach((tab) => {
+      tab.addEventListener("click", () => {
+        state.activeDrawerTab = tab.dataset.drawerTab;
+        document.querySelectorAll(".drawer-tab").forEach((t) => {
+          t.classList.toggle("is-active", t === tab);
+        });
+        renderDrawerBody();
+      });
+    });
+    $("drawer-btn-bookmark").addEventListener("click", () => {
+      if (!state.activeDrawerRepo) return;
+      toggleBookmark(state.activeDrawerRepo.repo.full_name, !state.activeDrawerRepo.bookmarked);
+    });
+    $("drawer-btn-compare").addEventListener("click", () => {
+      if (!state.activeDrawerRepo) return;
+      const name = state.activeDrawerRepo.repo.full_name;
+      toggleCompareSelection(name, !state.selectedCompare.has(name));
+    });
+    $("drawer-btn-export").addEventListener("click", () => {
+      if (!state.activeDrawerRepo) return;
+      const fullName = state.activeDrawerRepo.repo.full_name;
+      window.open(`/api/repos/${encodeRepoPath(fullName)}/markdown`, "_blank");
+    });
+
+    // Settings
+    $("btn-open-settings").addEventListener("click", openSettingsModal);
+    $("settings-close").addEventListener("click", closeSettingsModal);
+    $("settings-cancel").addEventListener("click", closeSettingsModal);
+    $("settings-backdrop").addEventListener("click", (e) => {
+      if (e.target === $("settings-backdrop")) closeSettingsModal();
+    });
+    $("settings-form").addEventListener("submit", saveSettings);
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        closeDrawer();
+        closeSettingsModal();
+      }
+    });
+
+    loadSystemStatus();
+    loadRecentSessions();
+    refreshLibraryCount();
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

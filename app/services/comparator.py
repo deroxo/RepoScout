@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any
+
+import httpx
+
+from app.database import utc_now_iso
+from app.models import AnalyzedRepo, ComparisonReport, ComparisonRow, RuntimeConfig
+from app.services.query_planner import _extract_json
+
+
+def _build_base_matrix(repos: list[AnalyzedRepo]) -> list[ComparisonRow]:
+    return [
+        ComparisonRow(
+            dimension="需求匹配度 & 定位",
+            values={
+                r.repo.full_name: f"{r.analysis.match_score}/100 · {r.analysis.reference_type}"
+                for r in repos
+            },
+        ),
+        ComparisonRow(
+            dimension="一句话定位",
+            values={r.repo.full_name: r.analysis.one_liner for r in repos},
+        ),
+        ComparisonRow(
+            dimension="核心可复用模块",
+            values={
+                r.repo.full_name: " / ".join(m.name for m in r.analysis.reusable_modules[:3]) or "见详情"
+                for r in repos
+            },
+        ),
+        ComparisonRow(
+            dimension="架构模式",
+            values={r.repo.full_name: r.analysis.architecture.pattern for r in repos},
+        ),
+        ComparisonRow(
+            dimension="主要技术栈",
+            values={
+                r.repo.full_name: ", ".join(r.analysis.architecture.tech_stack[:5]) or r.repo.language or "未知"
+                for r in repos
+            },
+        ),
+        ComparisonRow(
+            dimension="项目健康度",
+            values={
+                r.repo.full_name: f"{r.health.total_score}/100（{r.health.grade}）"
+                for r in repos
+            },
+        ),
+        ComparisonRow(
+            dimension="社区规模与活跃度",
+            values={
+                r.repo.full_name: (
+                    f"★ {r.repo.stars:,} · Forks {r.repo.forks:,} · "
+                    + (
+                        f"{r.health.days_since_push}天前更新"
+                        if r.health.days_since_push is not None
+                        else "更新时间未知"
+                    )
+                )
+                for r in repos
+            },
+        ),
+        ComparisonRow(
+            dimension="开源协议",
+            values={
+                r.repo.full_name: (
+                    f"{r.health.license_type}"
+                    + ("（商用友好）" if r.health.commercial_friendly is True else "（需评估）" if r.health.commercial_friendly is False else "")
+                )
+                for r in repos
+            },
+        ),
+        ComparisonRow(
+            dimension="架构优势",
+            values={
+                r.repo.full_name: "；".join(r.analysis.architecture.strengths[:2]) or "-"
+                for r in repos
+            },
+        ),
+        ComparisonRow(
+            dimension="主要局限/风险",
+            values={
+                r.repo.full_name: "；".join(
+                    (r.analysis.adoption_risks or r.analysis.architecture.tradeoffs)[:2]
+                )
+                or "-"
+                for r in repos
+            },
+        ),
+    ]
+
+
+def _build_heuristic_synthesis(repos: list[AnalyzedRepo], requirement: str) -> tuple[str, dict[str, str]]:
+    by_match = sorted(repos, key=lambda r: (r.analysis.match_score, r.health.total_score), reverse=True)
+    by_health = sorted(repos, key=lambda r: (r.health.total_score, r.repo.stars), reverse=True)
+    by_stars = sorted(repos, key=lambda r: r.repo.stars, reverse=True)
+
+    best_match = by_match[0]
+    best_health = by_health[0]
+    most_popular = by_stars[0]
+
+    best_for: dict[str, str] = {}
+    for item in repos:
+        if item.repo.full_name == best_match.repo.full_name:
+            best_for[item.repo.full_name] = f"最贴合当前需求（匹配 {item.analysis.match_score} 分），适合优先作为{item.analysis.reference_type}"
+        elif item.repo.full_name == best_health.repo.full_name:
+            best_for[item.repo.full_name] = f"工程质量与活跃度领先（健康度 {item.health.total_score} 分），适合参考工程实践"
+        elif item.repo.full_name == most_popular.repo.full_name:
+            best_for[item.repo.full_name] = f"社区生态最成熟（★ {item.repo.stars:,}），适合调研主流方案与踩坑经验"
+        else:
+            mod = item.analysis.reusable_modules[0].name if item.analysis.reusable_modules else "局部实现"
+            best_for[item.repo.full_name] = f"适合针对性借鉴「{mod}」与{item.analysis.architecture.pattern}"
+
+    req_label = f"针对需求「{requirement}」，" if requirement else ""
+    recommendation = (
+        f"{req_label}综合对比 {len(repos)} 个候选项目："
+        f"优先推荐重点研究 **{best_match.repo.full_name}**（需求匹配度 {best_match.analysis.match_score}/100，定位为{best_match.analysis.reference_type}）；"
+        f"若看重长期维护与工程规范，可重点参考 **{best_health.repo.full_name}**（健康度 {best_health.health.total_score}/100，协议 {best_health.health.license_type}）。"
+    )
+    return recommendation, best_for
+
+
+async def generate_comparison(
+    repos: list[AnalyzedRepo],
+    requirement: str,
+    config: RuntimeConfig,
+) -> ComparisonReport:
+    matrix = _build_base_matrix(repos)
+    recommendation, best_for = _build_heuristic_synthesis(repos, requirement)
+    mode = "heuristic"
+
+    if config.llm_api_key.strip() and config.llm_api_base.strip():
+        summary_payload = [
+            {
+                "full_name": r.repo.full_name,
+                "stars": r.repo.stars,
+                "license": r.health.license_type,
+                "health_score": r.health.total_score,
+                "match_score": r.analysis.match_score,
+                "reference_type": r.analysis.reference_type,
+                "one_liner": r.analysis.one_liner,
+                "core_features": r.analysis.core_features[:5],
+                "reusable_modules": [m.model_dump() for m in r.analysis.reusable_modules[:3]],
+                "architecture": r.analysis.architecture.model_dump(),
+                "risks": r.analysis.adoption_risks[:3],
+            }
+            for r in repos
+        ]
+
+        system_prompt = """你是一位资深技术架构师，正在为研发团队做开源项目横向选型与参考对比。
+请根据多个候选项目的结构化分析结果，给出精炼、可落地的对比结论。
+严格返回 JSON：
+{
+  "recommendation": "3-4句总结性选型建议，指出如果直接落地选谁、如果拆解参考模块选谁、各自核心差异是什么",
+  "best_for": {
+    "owner/repo1": "一句话说明该项目最适合的场景/借鉴点",
+    "owner/repo2": "一句话说明该项目最适合的场景/借鉴点"
+  },
+  "extra_rows": [
+    {
+      "dimension": "二次开发/借鉴成本",
+      "values": {"owner/repo1": "...", "owner/repo2": "..."}
+    },
+    {
+      "dimension": "差异化亮点",
+      "values": {"owner/repo1": "...", "owner/repo2": "..."}
+    }
+  ]
+}"""
+
+        user_prompt = (
+            f"用户需求：{requirement or '通用开源技术选型与架构参考'}\n\n"
+            f"候选项目分析数据：\n{json.dumps(summary_payload, ensure_ascii=False, indent=2)}"
+        )
+
+        endpoint = config.llm_api_base.rstrip("/") + "/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {config.llm_api_key.strip()}",
+            "Content-Type": "application/json",
+        }
+        payload: dict[str, Any] = {
+            "model": config.llm_model.strip() or "gpt-4o-mini",
+            "temperature": 0.25,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                resp = await client.post(endpoint, headers=headers, json=payload)
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                parsed = _extract_json(content)
+                if isinstance(parsed, dict):
+                    if parsed.get("recommendation"):
+                        recommendation = str(parsed["recommendation"])
+                    if isinstance(parsed.get("best_for"), dict):
+                        for r in repos:
+                            if r.repo.full_name in parsed["best_for"]:
+                                best_for[r.repo.full_name] = str(parsed["best_for"][r.repo.full_name])
+                    for row in parsed.get("extra_rows") or []:
+                        if isinstance(row, dict) and row.get("dimension") and isinstance(row.get("values"), dict):
+                            matrix.append(
+                                ComparisonRow(
+                                    dimension=str(row["dimension"]),
+                                    values={
+                                        r.repo.full_name: str(row["values"].get(r.repo.full_name, "-"))
+                                        for r in repos
+                                    },
+                                )
+                            )
+                    mode = "llm"
+        except Exception:
+            pass
+
+    return ComparisonReport(
+        id=uuid.uuid4().hex[:12],
+        requirement=requirement,
+        repo_full_names=[r.repo.full_name for r in repos],
+        recommendation=recommendation,
+        best_for=best_for,
+        matrix=matrix,
+        repos=repos,
+        analysis_mode=mode,
+        created_at=utc_now_iso(),
+    )
+
+
+def render_repo_markdown(item: AnalyzedRepo) -> str:
+    r = item.repo
+    h = item.health
+    a = item.analysis
+    lines = [
+        f"# {r.full_name} — 开源项目调研报告",
+        "",
+        f"- **仓库地址**: {r.html_url}",
+        f"- **调研需求**: {item.requirement or '综合评估'}",
+        f"- **需求匹配度**: `{a.match_score}/100`（定位：**{a.reference_type}**）",
+        f"- **项目健康度**: `{h.total_score}/100`（{h.grade}）",
+        f"- **核心指标**: ★ {r.stars:,} | Forks {r.forks:,} | Open Issues {r.open_issues:,} | License: {h.license_type}",
+        f"- **一句话概括**: {a.one_liner}",
+        "",
+        "## 1. 需求匹配分析",
+        a.match_summary,
+        "",
+        "## 2. 核心功能清单",
+        *[f"- {feat}" for feat in a.core_features],
+        "",
+        "## 3. 可复用业务模块与借鉴建议",
+    ]
+    for mod in a.reusable_modules:
+        path_part = f" (`{mod.path_hint}`)" if mod.path_hint else ""
+        lines.append(f"- **{mod.name}**{path_part}")
+        lines.append(f"  - 业务场景：{mod.business_scenario}")
+        lines.append(f"  - 借鉴方式：{mod.how_to_reference}")
+
+    lines.extend(
+        [
+            "",
+            "## 4. 技术栈与架构设计",
+            f"- **架构模式**: {a.architecture.pattern}",
+            f"- **技术栈**: {', '.join(a.architecture.tech_stack) or '未知'}",
+            f"- **核心目录**: {', '.join(a.architecture.key_directories) or '无'}",
+            f"- **关键入口**: {', '.join(a.architecture.entry_points) or '无'}",
+            "- **架构亮点**:",
+            *[f"  - {s}" for s in a.architecture.strengths],
+            "- **架构取舍**:",
+            *[f"  - {t}" for t in a.architecture.tradeoffs],
+            "",
+            "## 5. 健康度与风险评估",
+            f"- 活跃度 `{h.sub_scores.activity}/25` | 社区 `{h.sub_scores.community}/25` | 维护 `{h.sub_scores.maintenance}/25` | 工程治理 `{h.sub_scores.governance}/25`",
+            *[f"- [优势] {s}" for s in h.signals],
+            *[f"- [风险] {w}" for w in a.adoption_risks],
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def render_comparison_markdown(report: ComparisonReport) -> str:
+    names = report.repo_full_names
+    header = "| 对比维度 | " + " | ".join(names) + " |"
+    sep = "| --- | " + " | ".join(["---"] * len(names)) + " |"
+    rows = []
+    for row in report.matrix:
+        vals = [row.values.get(name, "-").replace("|", "\\|").replace("\n", " ") for name in names]
+        rows.append(f"| **{row.dimension}** | " + " | ".join(vals) + " |")
+
+    lines = [
+        "# 开源项目横向对比报告",
+        "",
+        f"- **对比需求**: {report.requirement or '多项目综合对比'}",
+        f"- **分析模式**: {report.analysis_mode}",
+        "",
+        "## 综合选型建议",
+        report.recommendation,
+        "",
+        "## 各项目最适用场景",
+        *[f"- **{name}**: {desc}" for name, desc in report.best_for.items()],
+        "",
+        "## 横向对比矩阵",
+        header,
+        sep,
+        *rows,
+    ]
+    return "\n".join(lines) + "\n"

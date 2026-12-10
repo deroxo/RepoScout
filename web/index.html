@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RepoScout — GitHub 开源项目需求洞察与参考分析工作台</title>
+  <meta name="description" content="输入你的业务或技术需求，自动爬取 GitHub 开源项目，深度分析功能模块、系统架构与项目健康度，生成多项目横向对比矩阵。" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23141518'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='%23ffffff' font-family='system-ui,sans-serif' font-size='14' font-weight='700'%3ERS%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand" id="brand-home" role="button" tabindex="0">
+        <span class="brand-mark" aria-hidden="true">RS</span>
+        <div class="brand-text">
+          <span class="brand-name">RepoScout</span>
+          <span class="brand-sub">开源项目洞察工作台</span>
+        </div>
+      </div>
+
+      <nav class="main-nav" aria-label="主导航">
+        <button class="nav-tab is-active" data-view="discover" id="nav-discover">需求探索</button>
+        <button class="nav-tab" data-view="library" id="nav-library">项目库 <span class="nav-count" id="library-count">0</span></button>
+        <button class="nav-tab" data-view="compare" id="nav-compare">横向对比 <span class="nav-count" id="compare-count">0</span></button>
+      </nav>
+
+      <div class="topbar-actions">
+        <div class="status-indicator" id="mode-indicator" title="当前分析引擎模式">
+          <span class="status-dot"></span>
+          <span id="mode-label">初始化中...</span>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btn-open-settings">引擎配置</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- VIEW 1: DISCOVER -->
+    <section class="view is-active" id="view-discover">
+      <div class="hero-block">
+        <h1>从业务需求出发，定位可复用、可参考的开源项目</h1>
+        <p class="hero-desc">
+          自动将自然语言需求拆解为 GitHub 检索策略，并发抓取 README、目录结构、依赖清单与活跃度信号，输出匹配度评估、可借鉴模块清单与架构分析。
+        </p>
+
+        <div class="composer-card">
+          <div class="composer-mode-bar">
+            <button class="mode-switch is-active" data-input-mode="requirement" id="switch-requirement">按需求自动检索</button>
+            <button class="mode-switch" data-input-mode="direct" id="switch-direct">指定仓库 URL 分析</button>
+          </div>
+
+          <!-- Requirement Mode -->
+          <form id="discover-form" class="composer-body">
+            <label for="requirement-input" class="sr-only">描述你的需求或想参考的业务功能</label>
+            <textarea
+              id="requirement-input"
+              rows="3"
+              placeholder="例如：我想做一个支持多文档解析、向量混合检索、带引用溯源和权限隔离的企业内部知识库问答系统，希望找可以直接部署或者核心 RAG 流水线值得借鉴的开源项目..."
+              required
+            ></textarea>
+
+            <div class="presets-row" aria-label="快捷需求示例">
+              <span class="presets-label">示例需求：</span>
+              <button type="button" class="preset-chip" data-preset="企业内部文档知识库 RAG 问答系统，需要支持 PDF/Markdown 切片、混合检索和来源引用">RAG 知识库问答</button>
+              <button type="button" class="preset-chip" data-preset="可视化工作流编排与自动化引擎，支持节点拖拽、定时调度、Webhook 触发与异步任务重试">可视化工作流编排</button>
+              <button type="button" class="preset-chip" data-preset="多租户 SaaS 后台脚手架，包含 RBAC 细粒度权限控制、团队管理、审计日志与订阅计费模块">多租户 SaaS 与权限</button>
+              <button type="button" class="preset-chip" data-preset="高并发网页爬虫与结构化数据提取框架，支持动态渲染、反爬代理池和清洗管道">爬虫与数据提取</button>
+            </div>
+
+            <div class="composer-controls">
+              <div class="filter-group">
+                <label class="field-inline">
+                  <span>主语言</span>
+                  <select id="filter-language">
+                    <option value="">不限</option>
+                    <option value="Python">Python</option>
+                    <option value="TypeScript">TypeScript</option>
+                    <option value="JavaScript">JavaScript</option>
+                    <option value="Go">Go</option>
+                    <option value="Rust">Rust</option>
+                    <option value="Java">Java</option>
+                    <option value="C#">C#</option>
+                    <option value="PHP">PHP</option>
+                  </select>
+                </label>
+
+                <label class="field-inline">
+                  <span>最低 Stars</span>
+                  <input type="number" id="filter-min-stars" value="100" min="0" max="500000" step="50" />
+                </label>
+
+                <label class="field-inline">
+                  <span>分析数量</span>
+                  <select id="filter-limit">
+                    <option value="4">4 个</option>
+                    <option value="6" selected>6 个</option>
+                    <option value="8">8 个</option>
+                    <option value="12">12 个</option>
+                  </select>
+                </label>
+
+                <label class="field-inline">
+                  <span>召回排序</span>
+                  <select id="filter-sort">
+                    <option value="best-match" selected>综合相关度</option>
+                    <option value="stars">Star 数量优先</option>
+                    <option value="updated">最近更新优先</option>
+                  </select>
+                </label>
+              </div>
+
+              <button type="submit" class="btn btn-primary" id="btn-start-discover">
+                开始爬取与分析
+              </button>
+            </div>
+          </form>
+
+          <!-- Direct URL Mode -->
+          <form id="direct-form" class="composer-body is-hidden">
+            <label for="direct-repos-input" class="field-label">GitHub 仓库列表（每行一个，支持完整 URL 或 <code>owner/repo</code>）</label>
+            <textarea
+              id="direct-repos-input"
+              rows="3"
+              placeholder="fastapi/fastapi&#10;https://github.com/langgenius/dify&#10;infiniflow/ragflow"
+              required
+            ></textarea>
+            <label for="direct-requirement-input" class="field-label">评估视角 / 你的需求背景（可选）</label>
+            <input
+              type="text"
+              id="direct-requirement-input"
+              class="text-input"
+              placeholder="例如：重点评估它们的插件扩展机制、任务调度架构以及二次开发难度"
+            />
+            <div class="composer-controls">
+              <label class="checkbox-inline">
+                <input type="checkbox" id="direct-force-refresh" />
+                <span>忽略本地缓存，强制重新爬取最新数据</span>
+              </label>
+              <button type="submit" class="btn btn-primary" id="btn-start-direct">
+                立即分析指定项目
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Recent History Strip -->
+        <div class="history-strip is-hidden" id="history-strip">
+          <span class="history-label">最近调研：</span>
+          <div class="history-list" id="history-list"></div>
+        </div>
+      </div>
+
+      <!-- Live Progress Panel -->
+      <div class="progress-panel is-hidden" id="progress-panel" aria-live="polite">
+        <div class="progress-top">
+          <div class="progress-title">
+            <span class="spinner" id="progress-spinner"></span>
+            <span id="progress-message">准备中...</span>
+          </div>
+          <span class="progress-counter" id="progress-counter"></span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="progress-fill" style="width: 0%"></div>
+        </div>
+        <div class="queries-bar is-hidden" id="queries-bar">
+          <span class="queries-label">检索策略：</span>
+          <div class="queries-tags" id="queries-tags"></div>
+        </div>
+      </div>
+
+      <!-- Error / Warning Banner -->
+      <div class="alert-banner is-hidden" id="error-banner" role="alert"></div>
+
+      <!-- Results Header & Grid -->
+      <div class="results-section is-hidden" id="results-section">
+        <div class="section-header">
+          <div>
+            <h2 id="results-title">候选项目分析结果</h2>
+            <p class="section-sub" id="results-subtitle"></p>
+          </div>
+          <div class="section-actions">
+            <select id="results-sort-select" class="select-sm" aria-label="结果排序">
+              <option value="match">按需求匹配度排序</option>
+              <option value="health">按健康度评分排序</option>
+              <option value="stars">按 Star 数量排序</option>
+            </select>
+          </div>
+        </div>
+        <div class="repo-grid" id="results-grid"></div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: LIBRARY -->
+    <section class="view" id="view-library">
+      <div class="section-header">
+        <div>
+          <h1>本地开源项目分析库</h1>
+          <p class="section-sub">所有爬取分析过的项目均持久化在本地 SQLite 中，支持快速检索、收藏沉淀与随时发起横向对比。</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input type="search" id="library-search" class="text-input toolbar-search" placeholder="搜索仓库名、功能特性、技术栈或历史需求..." />
+        <select id="library-lang-filter" class="select-sm">
+          <option value="">全部语言</option>
+          <option value="Python">Python</option>
+          <option value="TypeScript">TypeScript</option>
+          <option value="JavaScript">JavaScript</option>
+          <option value="Go">Go</option>
+          <option value="Rust">Rust</option>
+          <option value="Java">Java</option>
+        </select>
+        <label class="checkbox-inline">
+          <input type="checkbox" id="library-bookmarked-only" />
+          <span>仅看已收藏</span>
+        </label>
+        <button class="btn btn-secondary btn-sm" id="btn-refresh-library">刷新</button>
+      </div>
+
+      <div class="repo-grid" id="library-grid"></div>
+      <div class="empty-state is-hidden" id="library-empty">
+        <h3>项目库暂无记录</h3>
+        <p>前往「需求探索」输入你的业务需求，或直接贴入 GitHub 仓库链接开始分析。</p>
+      </div>
+    </section>
+
+    <!-- VIEW 3: COMPARE -->
+    <section class="view" id="view-compare">
+      <div class="section-header">
+        <div>
+          <h1>多项目横向对比矩阵</h1>
+          <p class="section-sub">勾选 2–5 个候选项目，从匹配度、可复用模块、架构模式、健康度与协议风险等维度生成结构化选型结论。</p>
+        </div>
+        <div class="section-actions">
+          <button class="btn btn-secondary btn-sm is-hidden" id="btn-export-compare-md">导出 Markdown 报告</button>
+        </div>
+      </div>
+
+      <div class="compare-setup-card">
+        <div class="compare-selected-row">
+          <span class="field-label">已选对比项目（2–5 个）：</span>
+          <div class="selected-chips" id="compare-selected-chips"></div>
+        </div>
+        <div class="compare-form-row">
+          <input
+            type="text"
+            id="compare-requirement-input"
+            class="text-input"
+            placeholder="补充对比关注点（例如：谁更适合做二次开发？谁的插件机制最清晰？）"
+          />
+          <button class="btn btn-primary" id="btn-run-compare" disabled>生成对比矩阵</button>
+        </div>
+      </div>
+
+      <div id="compare-loading" class="progress-panel is-hidden">
+        <div class="progress-top">
+          <div class="progress-title">
+            <span class="spinner"></span>
+            <span>正在综合分析候选项目差异并生成对比矩阵...</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="compare-result" class="compare-result is-hidden"></div>
+
+      <div class="past-comparisons is-hidden" id="past-comparisons-section">
+        <h3>历史对比记录</h3>
+        <div class="history-cards" id="past-comparisons-list"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- FLOATING COMPARE TRAY -->
+  <div class="compare-tray is-hidden" id="compare-tray">
+    <div class="compare-tray-inner">
+      <div class="tray-info">
+        <strong id="tray-count-text">已选择 0 个项目</strong>
+        <span class="tray-hint">选择 2–5 个项目即可生成横向对比矩阵</span>
+      </div>
+      <div class="tray-actions">
+        <button class="btn btn-ghost btn-sm" id="btn-tray-clear">清空</button>
+        <button class="btn btn-primary btn-sm" id="btn-tray-go" disabled>进入横向对比</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- REPO DETAIL SLIDE-OVER DRAWER -->
+  <div class="drawer-backdrop is-hidden" id="drawer-backdrop">
+    <aside class="drawer" id="repo-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <div class="drawer-header">
+        <div class="drawer-title-group">
+          <h2 id="drawer-title">owner/repo</h2>
+          <p id="drawer-subtitle" class="drawer-subtitle"></p>
+        </div>
+        <div class="drawer-header-actions">
+          <button class="btn btn-secondary btn-sm" id="drawer-btn-bookmark">收藏</button>
+          <button class="btn btn-secondary btn-sm" id="drawer-btn-compare">加入对比</button>
+          <button class="btn btn-secondary btn-sm" id="drawer-btn-export">导出 MD</button>
+          <a class="btn btn-secondary btn-sm" id="drawer-link-github" href="#" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+          <button class="icon-close" id="drawer-close" aria-label="关闭详情">&times;</button>
+        </div>
+      </div>
+
+      <div class="drawer-tabs" role="tablist">
+        <button class="drawer-tab is-active" data-drawer-tab="overview">功能与可复用模块</button>
+        <button class="drawer-tab" data-drawer-tab="architecture">技术栈与架构</button>
+        <button class="drawer-tab" data-drawer-tab="health">健康度评估</button>
+        <button class="drawer-tab" data-drawer-tab="readme">README 摘要</button>
+      </div>
+
+      <div class="drawer-body" id="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- SETTINGS MODAL -->
+  <div class="modal-backdrop is-hidden" id="settings-backdrop">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-header">
+        <div>
+          <h2 id="settings-title">爬虫与 LLM 分析引擎配置</h2>
+          <p class="modal-sub">配置保存在本地 SQLite 中。未配置 LLM 时自动使用内置本地规则引擎；配置后开启深度业务拆解与架构洞察。</p>
+        </div>
+        <button class="icon-close" id="settings-close" aria-label="关闭设置">&times;</button>
+      </div>
+
+      <form id="settings-form" class="modal-body">
+        <div class="rate-limit-box" id="rate-limit-box">
+          正在获取 GitHub API 剩余额度...
+        </div>
+
+        <div class="form-field">
+          <label for="cfg-github-token">GitHub Personal Access Token（可选，强烈推荐）</label>
+          <input type="password" id="cfg-github-token" class="text-input" placeholder="留空则保留当前配置；输入 ghp_... 可将限额提升至 5000 次/小时" autocomplete="off" />
+          <span class="field-hint" id="hint-github-token"></span>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="provider-presets">
+          <span class="field-label">快捷填充 OpenAI 兼容服务商：</span>
+          <div class="preset-btn-row">
+            <button type="button" class="preset-chip" data-provider="openai">OpenAI</button>
+            <button type="button" class="preset-chip" data-provider="deepseek">DeepSeek</button>
+            <button type="button" class="preset-chip" data-provider="dashscope">通义千问</button>
+            <button type="button" class="preset-chip" data-provider="openrouter">OpenRouter</button>
+            <button type="button" class="preset-chip" data-provider="ollama">Ollama 本地</button>
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="cfg-llm-base">LLM API Base URL</label>
+          <input type="url" id="cfg-llm-base" class="text-input" placeholder="https://api.openai.com/v1" />
+        </div>
+
+        <div class="form-field">
+          <label for="cfg-llm-key">LLM API Key</label>
+          <input type="password" id="cfg-llm-key" class="text-input" placeholder="留空则保留当前配置（输入 clear 可清空并切回本地规则模式）" autocomplete="off" />
+          <span class="field-hint" id="hint-llm-key"></span>
+        </div>
+
+        <div class="form-field">
+          <label for="cfg-llm-model">模型名称（Model）</label>
+          <input type="text" id="cfg-llm-model" class="text-input" placeholder="gpt-4o-mini / deepseek-chat / qwen-plus" />
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="settings-cancel">取消</button>
+          <button type="submit" class="btn btn-primary" id="settings-save">保存配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div class="toast is-hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
