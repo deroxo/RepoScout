@@ -1732,3 +1732,186 @@ input[type="number"]:focus {
 .test-line-info {
   color: var(--ink-secondary);
 }
+
+/* --- Custom Dropdown Select (Linear / Radix-style refined popover) --- */
+.native-select-hidden {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+  pointer-events: none !important;
+}
+
+.cselect {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.cselect-trigger {
+  height: 34px;
+  min-width: 88px;
+  padding: 0 10px 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(20, 21, 24, 0.04);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.cselect-trigger:hover {
+  border-color: var(--border-strong);
+  background: #fbfaf7;
+}
+
+.cselect-trigger:focus-visible,
+.cselect.is-open .cselect-trigger {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.12);
+}
+
+.cselect-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cselect-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--ink-muted);
+  flex-shrink: 0;
+  transition: transform 0.18s ease, color 0.15s ease;
+}
+
+.cselect.is-open .cselect-chevron {
+  transform: rotate(180deg);
+  color: var(--accent);
+}
+
+.cselect-menu {
+  position: fixed;
+  z-index: 120;
+  min-width: 140px;
+  max-height: 330px;
+  overflow-y: auto;
+  padding: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(20, 21, 24, 0.12), 0 2px 6px rgba(20, 21, 24, 0.05);
+  animation: cselectPop 0.13s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.cselect-menu::-webkit-scrollbar {
+  width: 6px;
+}
+
+.cselect-menu::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+
+@keyframes cselectPop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.cselect-option {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--ink-primary);
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.cselect-option:hover,
+.cselect-option.is-focused {
+  background: #f3f2ed;
+}
+
+.cselect-option.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.cselect-option.is-selected:hover,
+.cselect-option.is-selected.is-focused {
+  background: #e0edff;
+}
+
+.cselect-check {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  opacity: 0;
+  color: var(--accent);
+}
+
+.cselect-option.is-selected .cselect-check {
+  opacity: 1;
+}
+
+/* Harmonize adjacent filter inputs & checkboxes with custom selects */
+.field-inline input[type="number"] {
+  height: 34px;
+  width: 84px;
+  padding: 0 10px;
+  border-color: var(--border-subtle);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(20, 21, 24, 0.04);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.field-inline input[type="number"]:hover {
+  border-color: var(--border-strong);
+}
+
+.checkbox-inline input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.toolbar .text-input {
+  height: 36px;
+  border-color: var(--border-subtle);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(20, 21, 24, 0.04);
+}
