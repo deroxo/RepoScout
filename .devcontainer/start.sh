@@ -9,7 +9,7 @@ if pgrep -f "uvicorn app.main:app" >/dev/null 2>&1; then
 fi
 
 echo "Starting RepoScout Web Workbench on port 8000..."
-nohup uvicorn app.main:app --host 0.0.0.0 --port 8000 > "$LOG_FILE" 2>&1 &
+nohup python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 > "$LOG_FILE" 2>&1 &
 
 for _ in $(seq 1 20); do
   if curl -sf http://127.0.0.1:8000/api/health >/dev/null 2>&1; then
