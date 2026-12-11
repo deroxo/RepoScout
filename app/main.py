@@ -59,8 +59,8 @@ def create_app() -> FastAPI:
 
         svg = (
             "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
-            "<rect width='32' height='32' rx='6' fill='#0F4C81'/>"
-            "<path d='M9 10h14M9 16h10M9 22h14' stroke='#ffffff' stroke-width='2.4' stroke-linecap='round'/>"
+            "<rect width='32' height='32' rx='7' fill='#0E7490'/>"
+            "<path d='M9 10.5h14M9 16h9.5M9 21.5h14' stroke='#ffffff' stroke-width='2.4' stroke-linecap='round'/>"
             "</svg>"
         )
         return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})

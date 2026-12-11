@@ -1555,13 +1555,15 @@ function updateCompareTray() {
   const count = state.selectedCompare.size;
   $("compare-count").textContent = String(count);
   const tray = $("compare-tray");
-  if (count === 0 || state.view === "compare") {
+  const isVisible = count > 0 && state.view !== "compare";
+  if (!isVisible) {
     tray.classList.add("is-hidden");
   } else {
     tray.classList.remove("is-hidden");
     $("tray-count-text").textContent = `已选 ${count} 个对比项目`;
     $("btn-tray-go").disabled = count < 2;
   }
+  document.body.classList.toggle("has-compare-dock", isVisible);
 }
 
 function renderCompareSelection() {

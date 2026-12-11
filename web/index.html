@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RepoScout — GitHub 开源项目评估与模块参考工作台</title>
   <meta name="description" content="根据你的业务需求检索并分析 GitHub 开源项目，拆解可复用模块、系统架构、源码实现与项目健康度，生成多项目横向对比矩阵。" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230F4C81'/%3E%3Cpath d='M9 10h14M9 16h10M9 22h14' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230E7490'/%3E%3Cpath d='M9 10.5h14M9 16h9.5M9 21.5h14' stroke='%23ffffff' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/styles.css" />
 </head>
 <body>
@@ -437,45 +437,47 @@
         <button type="button" class="icon-close" id="settings-close" aria-label="关闭设置">&times;</button>
       </div>
 
-      <form id="settings-form" class="modal-body">
-        <div class="quota-box" id="rate-limit-box">正在查询 GitHub API 剩余额度</div>
+      <form id="settings-form" class="modal-form">
+        <div class="modal-body">
+          <div class="quota-box" id="rate-limit-box">正在查询 GitHub API 剩余额度</div>
 
-        <div class="field-group">
-          <label for="cfg-github-token" class="field-label">GitHub Personal Access Token（可选）</label>
-          <input type="password" id="cfg-github-token" class="text-input" placeholder="留空保持当前配置；填写 ghp_... 可将限额提升至 5000 次/小时" autocomplete="off" />
-          <span class="field-hint" id="hint-github-token"></span>
-        </div>
-
-        <hr class="rule" />
-
-        <div class="field-group">
-          <span class="field-label">快捷填充 OpenAI 兼容接口</span>
-          <div class="preset-list">
-            <button type="button" class="preset-btn" data-provider="openai">OpenAI</button>
-            <button type="button" class="preset-btn" data-provider="deepseek">DeepSeek</button>
-            <button type="button" class="preset-btn" data-provider="dashscope">通义千问</button>
-            <button type="button" class="preset-btn" data-provider="openrouter">OpenRouter</button>
-            <button type="button" class="preset-btn" data-provider="ollama">Ollama 本地</button>
+          <div class="field-group">
+            <label for="cfg-github-token" class="field-label">GitHub Personal Access Token（可选）</label>
+            <input type="password" id="cfg-github-token" class="text-input" placeholder="留空保持当前配置；填写 ghp_... 可将限额提升至 5000 次/小时" autocomplete="off" />
+            <span class="field-hint" id="hint-github-token"></span>
           </div>
-        </div>
 
-        <div class="field-group">
-          <label for="cfg-llm-base" class="field-label">API Base URL</label>
-          <input type="url" id="cfg-llm-base" class="text-input" placeholder="https://api.openai.com/v1" />
-        </div>
+          <hr class="rule" />
 
-        <div class="field-group">
-          <label for="cfg-llm-key" class="field-label">API Key</label>
-          <input type="password" id="cfg-llm-key" class="text-input" placeholder="留空保持当前配置；输入 clear 可清空并切回规则分析模式" autocomplete="off" />
-          <span class="field-hint" id="hint-llm-key"></span>
-        </div>
+          <div class="field-group">
+            <span class="field-label">快捷填充 OpenAI 兼容接口</span>
+            <div class="preset-list">
+              <button type="button" class="preset-btn" data-provider="openai">OpenAI</button>
+              <button type="button" class="preset-btn" data-provider="deepseek">DeepSeek</button>
+              <button type="button" class="preset-btn" data-provider="dashscope">通义千问</button>
+              <button type="button" class="preset-btn" data-provider="openrouter">OpenRouter</button>
+              <button type="button" class="preset-btn" data-provider="ollama">Ollama 本地</button>
+            </div>
+          </div>
 
-        <div class="field-group">
-          <label for="cfg-llm-model" class="field-label">模型名称</label>
-          <input type="text" id="cfg-llm-model" class="text-input" placeholder="gpt-4o-mini / deepseek-chat / qwen-plus" />
-        </div>
+          <div class="field-group">
+            <label for="cfg-llm-base" class="field-label">API Base URL</label>
+            <input type="url" id="cfg-llm-base" class="text-input" placeholder="https://api.openai.com/v1" />
+          </div>
 
-        <div class="test-result-box is-hidden" id="settings-test-result"></div>
+          <div class="field-group">
+            <label for="cfg-llm-key" class="field-label">API Key</label>
+            <input type="password" id="cfg-llm-key" class="text-input" placeholder="留空保持当前配置；输入 clear 可清空并切回规则分析模式" autocomplete="off" />
+            <span class="field-hint" id="hint-llm-key"></span>
+          </div>
+
+          <div class="field-group">
+            <label for="cfg-llm-model" class="field-label">模型名称</label>
+            <input type="text" id="cfg-llm-model" class="text-input" placeholder="gpt-4o-mini / deepseek-chat / qwen-plus" />
+          </div>
+
+          <div class="test-result-box is-hidden" id="settings-test-result"></div>
+        </div>
 
         <div class="modal-footer">
           <button type="button" class="btn btn-outline btn-sm" id="settings-test-btn">测试连接</button>
