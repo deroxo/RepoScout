@@ -1,11 +1,17 @@
 from __future__ import annotations
 
-import json
 import re
 
-import httpx
-
 from app.models import RuntimeConfig
+from app.services.llm_client import (
+    LLMClientError,
+    chat_completion,
+    extract_json_object,
+    is_llm_configured,
+)
+
+# Backwards-compatible alias
+_extract_json = extract_json_object
 
 # Bilingual domain vocabulary for high-recall fallback query planning without LLM
 CN_TO_EN_TERMS: dict[str, list[str]] = {
@@ -40,10 +46,12 @@ CN_TO_EN_TERMS: dict[str, list[str]] = {
     "预约": ["booking", "scheduling"],
     "定时任务": ["scheduler", "cron", "job-queue"],
     "任务队列": ["task-queue", "worker"],
+    "消息队列": ["message-queue", "broker"],
     "监控": ["monitoring", "observability"],
     "告警": ["alerting", "monitoring"],
     "日志": ["logging", "log-management"],
     "网关": ["api-gateway", "proxy"],
+    "限流": ["rate-limiter", "rate-limit"],
     "微服务": ["microservices", "distributed"],
     "短链": ["url-shortener"],
     "图床": ["image-hosting", "object-storage"],
@@ -68,12 +76,19 @@ CN_TO_EN_TERMS: dict[str, list[str]] = {
     "自动化测试": ["test-automation", "e2e"],
     "部署": ["deployment", "paas"],
     "容器": ["docker", "kubernetes"],
+    "协同": ["collaborative", "crdt"],
+    "白板": ["whiteboard", "canvas"],
+    "组件库": ["ui-components", "component-library"],
+    "解析": ["parser", "extractor"],
+    "图数据库": ["graph-database", "knowledge-graph"],
     "cms": ["cms", "headless-cms"],
     "crm": ["crm"],
     "erp": ["erp"],
     "saas": ["saas", "boilerplate"],
     "rag": ["rag", "llm"],
     "mcp": ["mcp", "model-context-protocol"],
+    "ocr": ["ocr", "document-ai"],
+    "pdf": ["pdf", "document-parser"],
 }
 
 STOPWORDS = {
@@ -84,36 +99,64 @@ STOPWORDS = {
 }
 
 
-def extract_keywords_fallback(requirement: str) -> list[str]:
+def _extract_concept_groups(requirement: str) -> list[list[str]]:
+    """Extract ordered concept synonym groups so fallback queries combine distinct concepts."""
     req_lower = requirement.lower()
-    matched: list[str] = []
+    groups: list[list[str]] = []
+    seen_terms: set[str] = set()
 
     for cn_key, en_terms in CN_TO_EN_TERMS.items():
         if cn_key in req_lower:
-            for term in en_terms:
-                if term not in matched:
-                    matched.append(term)
+            group = [t for t in en_terms if t not in seen_terms]
+            if group:
+                groups.append(group)
+                seen_terms.update(group)
 
     ascii_tokens = re.findall(r"[a-zA-Z][a-zA-Z0-9+#._-]{1,24}", requirement)
     for tok in ascii_tokens:
         cleaned = tok.strip("._-").lower()
-        if len(cleaned) >= 2 and cleaned not in STOPWORDS and cleaned not in matched:
-            matched.append(cleaned)
+        if len(cleaned) >= 2 and cleaned not in STOPWORDS and cleaned not in seen_terms:
+            groups.append([cleaned])
+            seen_terms.add(cleaned)
 
-    return matched
+    return groups
+
+
+def extract_keywords_fallback(requirement: str) -> list[str]:
+    flattened: list[str] = []
+    for group in _extract_concept_groups(requirement):
+        for term in group:
+            if term not in flattened:
+                flattened.append(term)
+    return flattened
 
 
 def build_fallback_queries(requirement: str, language: str | None = None) -> list[str]:
-    keywords = extract_keywords_fallback(requirement)
+    groups = _extract_concept_groups(requirement)
     queries: list[str] = []
 
-    if len(keywords) >= 3:
-        queries.append(" ".join(keywords[:3]))
-        queries.append(" ".join([keywords[0], keywords[2]]))
-        if len(keywords) >= 4:
-            queries.append(" ".join(keywords[1:4]))
-    elif keywords:
-        queries.append(" ".join(keywords))
+    if len(groups) >= 2:
+        # Query 1: primary term from top 2-3 distinct concepts (avoids AND-ing synonyms together)
+        primary = [g[0] for g in groups[:3]]
+        queries.append(" ".join(primary))
+
+        # Query 2: alternate synonym variation for broader recall
+        alt_terms: list[str] = []
+        for g in groups[:3]:
+            pick = g[1] if len(g) > 1 else g[0]
+            if pick not in alt_terms:
+                alt_terms.append(pick)
+        if alt_terms:
+            queries.append(" ".join(alt_terms[:3]))
+
+        # Query 3: focused 2-concept anchor or next concepts
+        if len(groups) >= 4:
+            queries.append(" ".join(g[0] for g in [groups[0], groups[2], groups[3]]))
+        elif len(groups) == 3:
+            queries.append(" ".join([groups[0][0], groups[2][0]]))
+    elif len(groups) == 1:
+        for term in groups[0][:2]:
+            queries.append(term)
     else:
         cleaned = re.sub(r"[^\w\u4e00-\u9fff\s-]+", " ", requirement).strip()
         queries.append(cleaned[:80] or "open source framework")
@@ -132,7 +175,7 @@ async def plan_github_queries(
     language: str | None = None,
 ) -> tuple[list[str], str]:
     """Use LLM when configured to plan 2-3 GitHub queries; returns (queries, fallback_reason)."""
-    if not (config.llm_api_key.strip() and config.llm_api_base.strip()):
+    if not is_llm_configured(config):
         return build_fallback_queries(requirement, language=language), ""
 
     system_prompt = (
@@ -146,58 +189,36 @@ async def plan_github_queries(
     if language:
         user_prompt += f"\nPreferred language: {language}"
 
-    endpoint = config.llm_api_base.rstrip("/") + "/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {config.llm_api_key.strip()}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": config.llm_model.strip() or "gpt-4o-mini",
-        "temperature": 0.2,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
-
     fallback_reason = ""
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.post(endpoint, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-            parsed = _extract_json(content)
-            queries = parsed.get("queries", []) if isinstance(parsed, dict) else []
-            cleaned = [
-                re.sub(r"\b(stars|language|fork|archived|pushed):\S+", "", str(q)).strip()
-                for q in queries
-                if str(q).strip()
-            ]
-            cleaned = [q for q in cleaned if q]
-            if cleaned:
-                return cleaned[:3], ""
-            fallback_reason = "LLM 检索词规划返回格式异常，已自动切回本地词库策略"
-    except httpx.HTTPStatusError as exc:
-        fallback_reason = f"LLM 检索词规划调用失败（HTTP {exc.response.status_code}），已降级为本地词库策略"
-    except Exception as exc:
-        fallback_reason = f"LLM 检索词规划连接异常（{type(exc).__name__}），已降级为本地词库策略"
+        content = await chat_completion(
+            config,
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+            timeout=20.0,
+            retries=1,
+        )
+        parsed = extract_json_object(content)
+        queries = parsed.get("queries", []) if isinstance(parsed, dict) else []
+        cleaned = [
+            re.sub(r"\b(stars|language|fork|archived|pushed):\S+", "", str(q)).strip()
+            for q in queries
+            if str(q).strip()
+        ]
+        cleaned = [q for q in cleaned if q]
+        if cleaned:
+            return cleaned[:3], ""
+        fallback_reason = "LLM 检索词规划返回格式异常，已自动切回本地词库策略"
+    except LLMClientError as exc:
+        if exc.status_code:
+            fallback_reason = f"LLM 检索词规划调用失败（HTTP {exc.status_code}），已降级为本地词库策略"
+        elif exc.is_timeout:
+            fallback_reason = "LLM 检索词规划请求超时，已降级为本地词库策略"
+        else:
+            fallback_reason = f"LLM 检索词规划连接异常（{exc}），已降级为本地词库策略"
 
     return build_fallback_queries(requirement, language=language), fallback_reason
 
-
-def _extract_json(text: str) -> dict | list | None:
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        match = re.search(r"\{[\s\S]*\}", text)
-        if match:
-            try:
-                return json.loads(match.group(0))
-            except json.JSONDecodeError:
-                return None
-    return None

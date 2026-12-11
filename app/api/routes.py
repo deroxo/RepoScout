@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import AsyncGenerator, Literal
+import re
+import time
+from typing import Any, AsyncGenerator, Literal
+from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -46,9 +49,24 @@ from app.services.github_crawler import (
     parse_repo_identifier,
 )
 from app.services.health_evaluator import evaluate_health
+from app.services.llm_client import is_llm_configured
 from app.services.query_planner import plan_github_queries
 
 router = APIRouter(prefix="/api", tags=["reposcout"])
+
+# Short-lived in-memory cache for /api/health GitHub rate-limit probe (avoids slow network stalls)
+_rate_limit_cache: dict[str, Any] = {"ts": 0.0, "token_hash": "", "data": None}
+_RATE_LIMIT_TTL_SECONDS = 30.0
+
+
+def _invalidate_rate_limit_cache() -> None:
+    _rate_limit_cache["ts"] = 0.0
+    _rate_limit_cache["data"] = None
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return cleaned or "reposcout_export"
 
 
 class UpdateSettingsRequest(BaseModel):
@@ -69,19 +87,41 @@ def _sse_event(event: str, payload: dict) -> str:
 
 
 @router.get("/health")
-async def get_health() -> dict:
+async def get_health(refresh_quota: bool = False) -> dict:
     cfg = await db.get_runtime_config()
     public_cfg = await db.get_public_runtime_config()
-    crawler = GitHubCrawler(token=cfg.github_token)
-    try:
-        rate_limit = await crawler.get_rate_limit()
-    except Exception:
-        rate_limit = {"core_remaining": None, "core_limit": None}
+    stats = await db.get_stats()
+
+    token_key = str(hash(cfg.github_token))
+    now = time.monotonic()
+    if (
+        not refresh_quota
+        and _rate_limit_cache["data"] is not None
+        and _rate_limit_cache["token_hash"] == token_key
+        and (now - _rate_limit_cache["ts"]) < _RATE_LIMIT_TTL_SECONDS
+    ):
+        rate_limit = _rate_limit_cache["data"]
+    else:
+        crawler = GitHubCrawler(token=cfg.github_token, timeout=4.0)
+        try:
+            rate_limit = await crawler.get_rate_limit()
+            _rate_limit_cache["ts"] = now
+            _rate_limit_cache["token_hash"] = token_key
+            _rate_limit_cache["data"] = rate_limit
+        except Exception:
+            rate_limit = {"core_remaining": None, "core_limit": None}
+
     return {
         "status": "ok",
         "config": public_cfg.model_dump(),
         "github_rate_limit": rate_limit,
+        "stats": stats,
     }
+
+
+@router.get("/stats")
+async def get_stats() -> dict[str, int]:
+    return await db.get_stats()
 
 
 @router.get("/settings", response_model=PublicRuntimeConfig)
@@ -91,6 +131,7 @@ async def get_settings() -> PublicRuntimeConfig:
 
 @router.put("/settings", response_model=PublicRuntimeConfig)
 async def update_settings(body: UpdateSettingsRequest) -> PublicRuntimeConfig:
+    _invalidate_rate_limit_cache()
     return await db.update_runtime_config(
         github_token=body.github_token,
         llm_api_base=body.llm_api_base,
@@ -118,7 +159,7 @@ async def test_settings_connection(body: ConnectionTestRequest) -> ConnectionTes
         llm_model=(body.llm_model or saved.llm_model).strip(),
     )
 
-    crawler = GitHubCrawler(token=effective.github_token)
+    crawler = GitHubCrawler(token=effective.github_token, timeout=12.0)
     (gh_ok, gh_msg, gh_rl), (llm_ok, llm_msg) = await asyncio.gather(
         crawler.verify_token(),
         test_llm_connection(effective),
@@ -134,11 +175,12 @@ async def test_settings_connection(body: ConnectionTestRequest) -> ConnectionTes
 
 
 @router.post("/discover/stream")
-async def discover_repositories_stream(body: SearchRequest) -> StreamingResponse:
+async def discover_repositories_stream(body: SearchRequest, request: Request) -> StreamingResponse:
     async def event_generator() -> AsyncGenerator[str, None]:
+        tasks: list[asyncio.Task[AnalyzedRepo]] = []
         try:
             cfg = await db.get_runtime_config()
-            mode = "llm" if (cfg.llm_api_key.strip() and cfg.llm_api_base.strip()) else "heuristic"
+            mode = "llm" if is_llm_configured(cfg) else "heuristic"
 
             yield _sse_event(
                 "stage",
@@ -230,6 +272,8 @@ async def discover_repositories_stream(body: SearchRequest) -> StreamingResponse
                 tasks = [asyncio.create_task(_process_one(item)) for item in candidates]
                 completed = 0
                 for coro in asyncio.as_completed(tasks):
+                    if await request.is_disconnected():
+                        return
                     try:
                         result = await coro
                         completed += 1
@@ -246,9 +290,9 @@ async def discover_repositories_stream(body: SearchRequest) -> StreamingResponse
                             },
                         )
                     except GitHubRateLimitError as exc:
-                        for pending in tasks:
-                            pending.cancel()
                         yield _sse_event("error", {"message": str(exc)})
+                        return
+                    except asyncio.CancelledError:
                         return
                     except Exception as exc:
                         completed += 1
@@ -282,8 +326,16 @@ async def discover_repositories_stream(body: SearchRequest) -> StreamingResponse
             )
         except GitHubRateLimitError as exc:
             yield _sse_event("error", {"message": str(exc)})
+        except asyncio.CancelledError:
+            return
         except Exception as exc:
             yield _sse_event("error", {"message": f"检索分析过程中出现异常：{exc}"})
+        finally:
+            for pending in tasks:
+                if not pending.done():
+                    pending.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     return StreamingResponse(
         event_generator(),
@@ -297,7 +349,7 @@ async def discover_repositories_stream(body: SearchRequest) -> StreamingResponse
 
 
 @router.post("/analyze-urls", response_model=list[AnalyzedRepo])
-async def analyze_direct_repos(body: DirectAnalyzeRequest) -> list[AnalyzedRepo]:
+async def analyze_direct_repos(body: DirectAnalyzeRequest, response: Response) -> list[AnalyzedRepo]:
     normalized: list[str] = []
     invalid: list[str] = []
     for raw in body.repos:
@@ -315,11 +367,13 @@ async def analyze_direct_repos(body: DirectAnalyzeRequest) -> list[AnalyzedRepo]
         )
 
     cfg = await db.get_runtime_config()
-    results: list[AnalyzedRepo] = []
+    semaphore = asyncio.Semaphore(3)
+    skipped: list[str] = [f"{bad}（格式无效）" for bad in invalid]
 
     async with GitHubCrawler(token=cfg.github_token) as crawler:
-        for full_name in normalized:
-            try:
+
+        async def _analyze_one(full_name: str) -> AnalyzedRepo | None:
+            async with semaphore:
                 cached = None if body.force_refresh else await db.get_cached_repo(full_name)
                 if cached and is_cache_fresh(cached[0].crawled_at, 24):
                     repo_meta, health_report = cached[0], cached[1]
@@ -328,18 +382,39 @@ async def analyze_direct_repos(body: DirectAnalyzeRequest) -> list[AnalyzedRepo]
                     health_report = evaluate_health(repo_meta)
 
                 analysis = await analyze_repository(repo_meta, health_report, body.requirement, cfg)
-                saved = await db.upsert_repository(
+                return await db.upsert_repository(
                     repo_meta,
                     health_report,
                     analysis=analysis,
                     requirement=body.requirement,
                 )
-                if saved:
-                    results.append(saved)
-            except GitHubRateLimitError as exc:
-                raise HTTPException(status_code=429, detail=str(exc)) from exc
-            except ValueError as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        outcomes = await asyncio.gather(*(_analyze_one(fn) for fn in normalized), return_exceptions=True)
+
+    results: list[AnalyzedRepo] = []
+    first_not_found: str | None = None
+    for full_name, outcome in zip(normalized, outcomes):
+        if isinstance(outcome, GitHubRateLimitError):
+            raise HTTPException(status_code=429, detail=str(outcome))
+        if isinstance(outcome, ValueError):
+            if first_not_found is None:
+                first_not_found = str(outcome)
+            skipped.append(f"{full_name}（未找到仓库）")
+            continue
+        if isinstance(outcome, Exception):
+            skipped.append(f"{full_name}（{outcome}）")
+            continue
+        if outcome is not None:
+            results.append(outcome)
+
+    if not results:
+        raise HTTPException(
+            status_code=404,
+            detail=first_not_found or f"所有指定仓库均分析失败：{'; '.join(skipped)}",
+        )
+
+    if skipped:
+        response.headers["X-RepoScout-Skipped"] = quote(json.dumps(skipped, ensure_ascii=False))
 
     results.sort(key=lambda r: (r.analysis.match_score, r.health.total_score), reverse=True)
     return results
@@ -356,6 +431,14 @@ async def get_session(session_id: str) -> dict:
     if not session:
         raise HTTPException(status_code=404, detail="未找到该检索记录")
     return session
+
+
+@router.delete("/sessions/{session_id}")
+async def delete_session(session_id: str) -> dict:
+    ok = await db.delete_search_session(session_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到该检索记录")
+    return {"ok": True}
 
 
 @router.post("/export/batch")
@@ -388,6 +471,7 @@ async def list_repos(
     q: str = "",
     language: str = "",
     tag: str = "",
+    sort_by: Literal["updated", "match", "health", "stars"] = "updated",
     limit: int = Query(default=100, ge=1, le=200),
 ) -> list[AnalyzedRepo]:
     return await db.list_repositories(
@@ -395,6 +479,7 @@ async def list_repos(
         query=q,
         language=language,
         tag=tag,
+        sort_by=sort_by,
         limit=limit,
     )
 
@@ -512,7 +597,7 @@ async def get_repo_history(owner: str, repo: str) -> list[AnalysisHistoryItem]:
 async def export_repo_markdown(owner: str, repo: str) -> PlainTextResponse:
     item = await get_repo(owner, repo)
     md = render_repo_markdown(item)
-    safe_name = f"{owner}_{repo}_report.md"
+    safe_name = f"{_safe_filename(owner)}_{_safe_filename(repo)}_report.md"
     return PlainTextResponse(
         content=md,
         media_type="text/markdown; charset=utf-8",
@@ -572,7 +657,12 @@ async def compare_repos(body: CompareRequest) -> ComparisonReport:
                     )
                 )
             else:
-                meta = await crawler.fetch_repository_details(full_name)
+                try:
+                    meta = await crawler.fetch_repository_details(full_name)
+                except GitHubRateLimitError as exc:
+                    raise HTTPException(status_code=429, detail=str(exc)) from exc
+                except ValueError as exc:
+                    raise HTTPException(status_code=404, detail=str(exc)) from exc
                 health = evaluate_health(meta)
                 analysis = await analyze_repository(meta, health, body.requirement or "多项目横向对比分析", cfg)
                 saved = await db.upsert_repository(meta, health, analysis=analysis, requirement=body.requirement)
@@ -592,11 +682,20 @@ async def list_comparisons(limit: int = Query(default=15, ge=1, le=50)) -> list[
     return await db.list_comparisons(limit=limit)
 
 
+@router.delete("/comparisons/{comparison_id}")
+async def delete_comparison(comparison_id: str) -> dict:
+    ok = await db.delete_comparison(comparison_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="未找到该对比记录")
+    return {"ok": True}
+
+
 @router.post("/compare/markdown")
 async def export_comparison_markdown(report: ComparisonReport) -> PlainTextResponse:
     md = render_comparison_markdown(report)
+    safe_id = _safe_filename(report.id)
     return PlainTextResponse(
         content=md,
         media_type="text/markdown; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="comparison_{report.id}.md"'},
+        headers={"Content-Disposition": f'attachment; filename="comparison_{safe_id}.md"'},
     )

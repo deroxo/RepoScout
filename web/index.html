@@ -144,7 +144,10 @@
           <!-- Direct URL Mode -->
           <form id="direct-form" class="rail-form is-hidden">
             <div class="field-group">
-              <label for="direct-repos-input" class="field-label">GitHub 仓库地址（每行一个）</label>
+              <div class="field-label-row">
+                <label for="direct-repos-input" class="field-label">GitHub 仓库地址（每行一个）</label>
+                <button type="button" class="link-btn" id="btn-fill-direct-sample">填入示例</button>
+              </div>
               <textarea
                 id="direct-repos-input"
                 rows="4"
@@ -228,7 +231,7 @@
               </div>
               <div class="spec-item">
                 <h3>多项目横向对比</h3>
-                <p>勾选 2 至 5 个候选项目生成结构化对比矩阵，一键导出 Markdown 或 CSV 调研文档沉淀给团队。</p>
+                <p>勾选 2 至 5 个候选项目生成结构化对比矩阵，一键导出或复制 Markdown / CSV 调研文档沉淀给团队。</p>
               </div>
             </div>
 
@@ -259,6 +262,17 @@
                   <option value="stars">按 Star 排序</option>
                 </select>
               </div>
+            </div>
+
+            <div class="results-filter-strip" id="results-filter-strip">
+              <div class="ref-filter-group" id="results-ref-filters" role="group" aria-label="按推荐定位筛选">
+                <button type="button" class="filter-pill is-active" data-ref-filter="">全部</button>
+                <button type="button" class="filter-pill" data-ref-filter="直接选用">直接选用</button>
+                <button type="button" class="filter-pill" data-ref-filter="核心模块参考">核心模块参考</button>
+                <button type="button" class="filter-pill" data-ref-filter="架构设计参考">架构设计参考</button>
+                <button type="button" class="filter-pill" data-ref-filter="部分灵感借鉴">部分灵感借鉴</button>
+              </div>
+              <div class="results-metrics" id="results-metrics"></div>
             </div>
 
             <div class="dossier-ledger" id="results-grid"></div>
@@ -294,6 +308,12 @@
           <option value="架构参考">架构参考</option>
           <option value="已选用">已选用</option>
         </select>
+        <select id="library-sort-filter" aria-label="项目库排序">
+          <option value="updated">最近更新</option>
+          <option value="match">匹配度优先</option>
+          <option value="health">健康度优先</option>
+          <option value="stars">Star 优先</option>
+        </select>
         <label class="check-inline">
           <input type="checkbox" id="library-bookmarked-only" />
           <span>仅看收藏</span>
@@ -315,13 +335,20 @@
           <h1>横向对比矩阵</h1>
           <p class="pane-sub">选择 2 至 5 个候选项目，在架构模式、可复用模块、健康度与协议风险等维度并排对比。</p>
         </div>
-        <button type="button" class="btn btn-outline btn-sm is-hidden" id="btn-export-compare-md">导出对比报告</button>
+        <div class="pane-actions">
+          <button type="button" class="btn btn-outline btn-sm is-hidden" id="btn-copy-compare-md">复制 Markdown</button>
+          <button type="button" class="btn btn-outline btn-sm is-hidden" id="btn-export-compare-md">导出对比报告</button>
+        </div>
       </div>
 
       <div class="compare-bar">
         <div class="compare-selection">
           <span class="field-label">已选对比项目</span>
           <div class="selected-chips" id="compare-selected-chips"></div>
+        </div>
+        <div class="quick-pick-block is-hidden" id="compare-quick-pick">
+          <span class="preset-caption">从项目库快速加入对比</span>
+          <div class="preset-list" id="compare-quick-pick-list"></div>
         </div>
         <div class="compare-action-row">
           <input
@@ -381,6 +408,7 @@
           <button type="button" class="btn btn-outline btn-xs" id="drawer-btn-bookmark">收藏</button>
           <button type="button" class="btn btn-outline btn-xs" id="drawer-btn-compare">对比</button>
           <button type="button" class="btn btn-outline btn-xs" id="drawer-btn-refresh" title="重新从 GitHub 抓取最新数据并评估">刷新数据</button>
+          <button type="button" class="btn btn-outline btn-xs" id="drawer-btn-copy-md">复制 Markdown</button>
           <button type="button" class="btn btn-outline btn-xs" id="drawer-btn-export">导出 Markdown</button>
           <a class="btn btn-outline btn-xs" id="drawer-link-github" href="#" target="_blank" rel="noopener noreferrer">打开 GitHub</a>
         </div>
@@ -463,6 +491,6 @@
   <!-- TOAST -->
   <div class="toast is-hidden" id="toast" role="status" aria-live="polite"></div>
 
-  <script src="/static/js/app.js"></script>
+  <script type="module" src="/static/js/app.js"></script>
 </body>
 </html>

@@ -83,3 +83,45 @@ async def test_comparison_matrix_and_markdown_export():
     assert "org/flow-b" in report.best_for
     md = render_comparison_markdown(report)
     assert "| 对比维度 | org/flow-a | org/flow-b |" in md
+
+
+def test_heuristic_avoids_false_positive_modules_and_frameworks():
+    repo = RepoMetadata(
+        full_name="org/plain-storage",
+        name="plain-storage",
+        owner="org",
+        html_url="https://github.com/org/plain-storage",
+        description="=HYPERLINK(\"http://evil.com\",\"Click\") storage engine",
+        language="Go",
+        stars=600,
+        forks=50,
+        license_spdx="MIT",
+        pushed_at="2026-12-01T00:00:00Z",
+        created_at="2025-01-01T00:00:00Z",
+        tree_paths=[
+            "build/",
+            "guide/",
+            "storage/",
+            "migrations/",
+            "client/",
+            "cmd/main.go",
+        ],
+        manifests={"go.mod": "module example.com/revenue-reactive-nexttick\n"},
+    )
+    health = evaluate_health(repo)
+    analysis = analyze_repo_heuristic(repo, health, "分布式存储引擎")
+
+    mod_names = {m.name for m in analysis.reusable_modules}
+    assert "检索增强（RAG）模块" not in mod_names
+    assert "前端组件/交互层" not in mod_names
+    assert "命令行工具模块" not in mod_names
+
+    assert "Vue.js" not in analysis.architecture.tech_stack
+    assert "React" not in analysis.architecture.tech_stack
+    assert "Next.js" not in analysis.architecture.tech_stack
+
+    from app.services.comparator import render_batch_csv
+
+    csv_text = render_batch_csv([AnalyzedRepo(repo=repo, health=health, analysis=analysis)])
+    assert "'=HYPERLINK" in csv_text
+

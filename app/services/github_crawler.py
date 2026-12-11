@@ -38,24 +38,32 @@ README_CANDIDATES = (
     "README.rst",
 )
 
-NON_ENGINEERING_NAME_PATTERNS = (
+NON_ENGINEERING_SUBSTRING_PATTERNS = (
     "awesome-",
     "-awesome",
     "awesome_",
-    "roadmap",
-    "interview",
     "cheatsheet",
     "cheat-sheet",
     "curated-list",
     "study-notes",
+    "reading-list",
+    "interview-questions",
+)
+
+NON_ENGINEERING_NAME_TOKENS = {
+    "awesome",
+    "roadmap",
+    "interview",
+    "interviews",
+    "cheatsheet",
     "books",
     "tutorials",
-    "tutorial-",
+    "tutorial",
     "papers",
-    "reading-list",
     "resources",
     "collection",
-)
+    "collections",
+}
 
 NON_ENGINEERING_DESC_PATTERNS = (
     "curated list",
@@ -93,12 +101,18 @@ class GitHubRateLimitError(RuntimeError):
 
 
 def parse_repo_identifier(raw: str) -> str | None:
-    """Normalize a GitHub URL or 'owner/repo' string into 'owner/repo'."""
+    """Normalize a GitHub URL, SSH remote, or 'owner/repo' string into 'owner/repo'."""
     text = raw.strip()
     if not text:
         return None
+    # Strip query string or fragment before matching
+    text = re.split(r"[?#]", text, maxsplit=1)[0].strip()
+
+    ssh_match = re.match(r"^git@github\.com:([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$", text)
     url_match = re.search(r"github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)", text)
-    if url_match:
+    if ssh_match:
+        owner, repo = ssh_match.group(1), ssh_match.group(2)
+    elif url_match:
         owner, repo = url_match.group(1), url_match.group(2)
     else:
         parts = text.strip("/").split("/")
@@ -107,7 +121,7 @@ def parse_repo_identifier(raw: str) -> str | None:
         owner, repo = parts[0], parts[1]
 
     repo = re.sub(r"\.git$", "", repo)
-    if not owner or not repo:
+    if not owner or not repo or owner in {".", ".."} or repo in {".", ".."}:
         return None
     if not re.match(r"^[A-Za-z0-9_.-]+$", owner) or not re.match(r"^[A-Za-z0-9_.-]+$", repo):
         return None
@@ -123,14 +137,15 @@ def is_non_engineering_repo(item: dict[str, Any]) -> bool:
 
     if topics & NON_ENGINEERING_TOPICS:
         return True
-    if any(pat in name for pat in NON_ENGINEERING_NAME_PATTERNS):
+    if any(pat in name for pat in NON_ENGINEERING_SUBSTRING_PATTERNS):
+        return True
+    name_tokens = {tok for tok in re.split(r"[-_.\s]+", name) if tok}
+    if name_tokens & NON_ENGINEERING_NAME_TOKENS:
         return True
     if any(pat in desc for pat in NON_ENGINEERING_DESC_PATTERNS):
         return True
-    if not lang or lang in {"markdown", "tex", "html"}:
-        # Pure markdown / no-language repos are rarely reusable codebases unless explicitly named as a framework
-        if not lang or lang == "markdown":
-            return True
+    if not lang or lang == "markdown":
+        return True
     return False
 
 
@@ -186,6 +201,17 @@ class GitHubCrawler:
         rem = resp.headers.get("X-RateLimit-Remaining")
         if rem is not None and rem.isdigit():
             self.core_remaining = int(rem)
+
+    @staticmethod
+    def _is_rate_limited(resp: httpx.Response) -> bool:
+        if resp.status_code == 429:
+            return True
+        if resp.status_code == 403:
+            if resp.headers.get("X-RateLimit-Remaining") == "0":
+                return True
+            if "rate limit" in resp.text.lower():
+                return True
+        return False
 
     @property
     def _is_quota_saver(self) -> bool:
@@ -308,9 +334,9 @@ class GitHubCrawler:
                     params["order"] = "desc"
 
                 resp = await client.get("/search/repositories", params=params)
-                if resp.status_code == 403 and resp.headers.get("X-RateLimit-Remaining") == "0":
+                if self._is_rate_limited(resp):
                     raise GitHubRateLimitError(
-                        "GitHub 搜索速率限制已耗尽。请在右上角「引擎配置」中添加 GITHUB_TOKEN 后重试。"
+                        "GitHub 搜索速率限制已耗尽。请在右上角「接口设置」中添加 GITHUB_TOKEN 后重试。"
                     )
                 if resp.status_code != 200:
                     continue
@@ -353,9 +379,9 @@ class GitHubCrawler:
             if base_item is None:
                 resp = await api_client.get(f"/repos/{full_name}")
                 self._update_rate_limit(resp)
-                if resp.status_code == 403 and resp.headers.get("X-RateLimit-Remaining") == "0":
+                if self._is_rate_limited(resp):
                     raise GitHubRateLimitError(
-                        "GitHub API 速率限制已耗尽。请在「引擎配置」中添加 GITHUB_TOKEN 后重试。"
+                        "GitHub API 速率限制已耗尽。请在「接口设置」中添加 GITHUB_TOKEN 后重试。"
                     )
                 if resp.status_code == 404:
                     raise ValueError(f"未找到 GitHub 仓库：{full_name}")
@@ -460,7 +486,7 @@ class GitHubCrawler:
             self._update_rate_limit(api_resp)
             if api_resp.status_code == 404:
                 raise FileNotFoundError(f"未找到文件：{clean_path}")
-            if api_resp.status_code == 403 and api_resp.headers.get("X-RateLimit-Remaining") == "0":
+            if self._is_rate_limited(api_resp):
                 raise GitHubRateLimitError("GitHub API 速率限制已耗尽，请配置 GITHUB_TOKEN 后重试。")
             api_resp.raise_for_status()
             data = api_resp.json()
@@ -580,15 +606,24 @@ class GitHubCrawler:
     ) -> dict[str, str]:
         root_files = {p for p in tree_paths if "/" not in p}
         targets = [name for name in MANIFEST_CANDIDATES if name in root_files][:3]
-        if not targets and not tree_paths:
+        if not targets and tree_paths:
+            # Support monorepo / split frontend+backend repos (0 API quota via raw!)
+            sub_candidates = [
+                p
+                for p in tree_paths
+                if p.count("/") == 1 and p.split("/", 1)[1] in MANIFEST_CANDIDATES
+            ]
+            targets = sub_candidates[:3]
+        elif not targets and not tree_paths:
             # If tree failed (e.g. rate limit), probe top 3 common manifests via raw (0 quota!)
             targets = ["package.json", "pyproject.toml", "go.mod"]
         if not targets:
             return {}
 
         async def _get_file(filename: str) -> tuple[str, str]:
+            encoded_path = "/".join(quote(seg, safe="") for seg in filename.split("/"))
             try:
-                raw_resp = await raw_client.get(f"/{full_name}/{branch}/{filename}")
+                raw_resp = await raw_client.get(f"/{full_name}/{branch}/{encoded_path}")
                 if raw_resp.status_code == 200 and raw_resp.text.strip():
                     return filename, raw_resp.text[:3500]
             except Exception:
@@ -596,7 +631,7 @@ class GitHubCrawler:
             if self._is_quota_saver:
                 return filename, ""
             try:
-                resp = await api_client.get(f"/repos/{full_name}/contents/{filename}")
+                resp = await api_client.get(f"/repos/{full_name}/contents/{encoded_path}")
                 self._update_rate_limit(resp)
                 if resp.status_code != 200:
                     return filename, ""

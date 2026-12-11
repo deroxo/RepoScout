@@ -31,10 +31,18 @@ def create_app() -> FastAPI:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-RepoScout-Skipped"],
     )
+
+    @app.middleware("http")
+    async def add_security_headers(request, call_next):
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        return response
 
     app.include_router(api_router)
 
@@ -44,6 +52,18 @@ def create_app() -> FastAPI:
         @app.get("/", include_in_schema=False)
         async def serve_index() -> FileResponse:
             return FileResponse(WEB_DIR / "index.html")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def serve_favicon():
+        from fastapi.responses import Response
+
+        svg = (
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
+            "<rect width='32' height='32' rx='6' fill='#0F4C81'/>"
+            "<path d='M9 10h14M9 16h10M9 22h14' stroke='#ffffff' stroke-width='2.4' stroke-linecap='round'/>"
+            "</svg>"
+        )
+        return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
 
     return app
 

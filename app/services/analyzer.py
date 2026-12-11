@@ -4,8 +4,6 @@ import json
 import re
 from typing import Any
 
-import httpx
-
 from app.models import (
     ArchitectureSummary,
     HealthReport,
@@ -15,7 +13,13 @@ from app.models import (
     ReusableModule,
     RuntimeConfig,
 )
-from app.services.query_planner import _extract_json, extract_keywords_fallback
+from app.services.llm_client import (
+    LLMClientError,
+    chat_completion,
+    extract_json_object,
+    is_llm_configured,
+)
+from app.services.query_planner import extract_keywords_fallback
 
 KNOWN_FRAMEWORKS: dict[str, str] = {
     "fastapi": "FastAPI",
@@ -30,6 +34,7 @@ KNOWN_FRAMEWORKS: dict[str, str] = {
     "llama-index": "LlamaIndex",
     "pydantic": "Pydantic",
     "next": "Next.js",
+    "nextjs": "Next.js",
     "react": "React",
     "vue": "Vue.js",
     "nuxt": "Nuxt",
@@ -51,6 +56,7 @@ KNOWN_FRAMEWORKS: dict[str, str] = {
     "spring-boot": "Spring Boot",
     "redis": "Redis",
     "postgres": "PostgreSQL",
+    "postgresql": "PostgreSQL",
     "psycopg": "PostgreSQL",
     "mongodb": "MongoDB",
     "elasticsearch": "Elasticsearch",
@@ -58,6 +64,7 @@ KNOWN_FRAMEWORKS: dict[str, str] = {
     "milvus": "Milvus",
     "chromadb": "ChromaDB",
     "sqlite": "SQLite",
+    "aiosqlite": "SQLite",
     "docker": "Docker",
     "kubernetes": "Kubernetes",
     "graphql": "GraphQL",
@@ -68,16 +75,25 @@ KNOWN_FRAMEWORKS: dict[str, str] = {
 
 DIR_MODULE_HINTS: dict[str, tuple[str, str, str]] = {
     "auth": ("认证与权限模块", "用户登录、鉴权、RBAC 权限控制", "参考其中的中间件、Token 签发与权限校验分层设计"),
+    "rbac": ("认证与权限模块", "用户登录、鉴权、RBAC 权限控制", "参考其中的角色策略与细粒度权限校验分层设计"),
     "api": ("API 接口层", "对外 REST/GraphQL 路由与请求参数校验", "参考路由组织、错误码规范与 DTO 校验模式"),
     "services": ("核心业务服务层", "复杂业务编排与领域逻辑解耦", "重点参考业务用例拆分方式，可直接迁移同类流程逻辑"),
+    "service": ("核心业务服务层", "复杂业务编排与领域逻辑解耦", "重点参考业务用例拆分方式，可直接迁移同类流程逻辑"),
     "core": ("核心引擎/基础设施层", "配置管理、核心抽象与通用能力封装", "参考其核心抽象接口与插件扩展机制"),
     "plugins": ("插件/扩展体系", "可插拔功能扩展与第三方生态接入", "参考插件注册表、生命周期钩子与配置隔离实现"),
+    "plugin": ("插件/扩展体系", "可插拔功能扩展与第三方生态接入", "参考插件注册表、生命周期钩子与配置隔离实现"),
     "workers": ("异步任务/后台队列模块", "耗时任务异步处理、定时调度与失败重试", "参考任务分发、并发控制与状态持久化设计"),
+    "worker": ("异步任务/后台队列模块", "耗时任务异步处理、定时调度与失败重试", "参考任务分发、并发控制与状态持久化设计"),
+    "scheduler": ("定时调度模块", "周期性任务编排、触发器与状态管理", "参考调度器循环、幂等保证与失败重试策略"),
     "crawler": ("爬虫/数据采集模块", "网页抓取、反爬策略与结构化提取", "参考请求限流、重试与解析器解耦结构"),
+    "crawlers": ("爬虫/数据采集模块", "网页抓取、反爬策略与结构化提取", "参考请求限流、重试与解析器解耦结构"),
     "scraper": ("数据抓取模块", "目标站点内容提取与清洗管道", "参考抓取器基类与数据管道抽象"),
+    "scrapers": ("数据抓取模块", "目标站点内容提取与清洗管道", "参考抓取器基类与数据管道抽象"),
     "rag": ("检索增强（RAG）模块", "文档切片、向量化检索与上下文召回", "参考切片策略、混合检索与重排流程"),
     "agents": ("AI Agent 编排模块", "工具调用、多步骤规划与记忆管理", "参考工具定义协议、状态机与容错回退"),
+    "agent": ("AI Agent 编排模块", "工具调用、多步骤规划与记忆管理", "参考工具定义协议、状态机与容错回退"),
     "workflow": ("工作流引擎模块", "节点编排、条件分支与流程执行", "参考 DAG 调度、节点抽象与执行日志记录"),
+    "workflows": ("工作流引擎模块", "节点编排、条件分支与流程执行", "参考 DAG 调度、节点抽象与执行日志记录"),
     "ui": ("前端组件/交互层", "可复用 UI 组件与页面状态管理", "参考交互布局、组件封装与前后端数据契约"),
     "web": ("Web 前端应用", "用户交互界面与可视化展示", "参考页面信息架构与接口联调方式"),
     "frontend": ("前端工程模块", "独立前端应用与状态流管理", "参考组件分层与 API Client 封装"),
@@ -98,6 +114,11 @@ def _truncate_text(text: str, limit: int) -> str:
     return clipped.rstrip(" ,.;:") + "…"
 
 
+def _has_token_match(text: str, needle: str) -> bool:
+    pattern = rf"(?<![a-z0-9_@-]){re.escape(needle)}(?![a-z0-9_-])"
+    return bool(re.search(pattern, text))
+
+
 def _detect_tech_stack(repo: RepoMetadata) -> list[str]:
     stack: list[str] = []
     if repo.language:
@@ -108,7 +129,7 @@ def _detect_tech_stack(repo: RepoMetadata) -> list[str]:
 
     combined = "\n".join(repo.manifests.values()).lower() + "\n" + " ".join(repo.topics).lower()
     for needle, label in KNOWN_FRAMEWORKS.items():
-        if needle in combined and label not in stack:
+        if label not in stack and _has_token_match(combined, needle):
             stack.append(label)
 
     tree_lower = " ".join(repo.tree_paths).lower()
@@ -270,10 +291,13 @@ def analyze_repo_heuristic(
     reusable_modules: list[ReusableModule] = []
     seen_names: set[str] = set()
     for path in repo.tree_paths:
+        if not path.endswith("/"):
+            continue
         clean = path.rstrip("/")
         segment = clean.split("/")[-1].lower()
+        seg_tokens = {tok for tok in re.split(r"[-_.\s]+", segment) if tok}
         for hint_key, (mod_name, scenario, how_to) in DIR_MODULE_HINTS.items():
-            if (segment == hint_key or hint_key in segment) and mod_name not in seen_names:
+            if (segment == hint_key or hint_key in seg_tokens) and mod_name not in seen_names:
                 seen_names.add(mod_name)
                 reusable_modules.append(
                     ReusableModule(
@@ -331,35 +355,26 @@ def analyze_repo_heuristic(
 
 async def test_llm_connection(config: RuntimeConfig) -> tuple[bool | None, str]:
     """Send a minimal chat completion ping to verify OpenAI-compatible LLM connectivity."""
-    if not (config.llm_api_key.strip() and config.llm_api_base.strip()):
+    if not is_llm_configured(config):
         return None, "未填写 LLM API Key，当前将使用内置本地规则引擎。"
 
-    endpoint = config.llm_api_base.rstrip("/") + "/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {config.llm_api_key.strip()}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": config.llm_model.strip() or "gpt-4o-mini",
-        "max_tokens": 12,
-        "temperature": 0,
-        "messages": [{"role": "user", "content": "Reply with OK"}],
-    }
     try:
-        async with httpx.AsyncClient(timeout=18.0) as client:
-            resp = await client.post(endpoint, headers=headers, json=payload)
-            if resp.status_code == 401:
-                return False, "LLM 鉴权失败（HTTP 401），请检查 API Key 是否正确。"
-            if resp.status_code == 404:
-                return False, f"接口或模型不存在（HTTP 404），请检查 Base URL 与模型名「{config.llm_model}」。"
-            resp.raise_for_status()
-            data = resp.json()
-            reply = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-            return True, f"LLM 连接成功（模型 {config.llm_model}，返回：{reply[:24] or 'OK'}）"
-    except httpx.HTTPStatusError as exc:
-        detail = exc.response.text[:140].strip()
-        return False, f"LLM 接口报错 HTTP {exc.response.status_code}：{detail}"
-    except Exception as exc:
+        reply = await chat_completion(
+            config,
+            [{"role": "user", "content": "Reply with OK"}],
+            temperature=0,
+            max_tokens=12,
+            timeout=18.0,
+            retries=0,
+        )
+        return True, f"LLM 连接成功（模型 {config.llm_model}，返回：{reply[:24] or 'OK'}）"
+    except LLMClientError as exc:
+        if exc.status_code == 401:
+            return False, "LLM 鉴权失败（HTTP 401），请检查 API Key 是否正确。"
+        if exc.status_code == 404:
+            return False, f"接口或模型不存在（HTTP 404），请检查 Base URL 与模型名「{config.llm_model}」。"
+        if exc.status_code:
+            return False, f"LLM 接口报错 {exc}"
         return False, f"无法连接 LLM 接口：{exc}"
 
 
@@ -370,7 +385,7 @@ async def analyze_repository(
     config: RuntimeConfig,
 ) -> RepoAnalysis:
     """Analyze a repository using an OpenAI-compatible LLM if configured, else heuristic fallback."""
-    if not (config.llm_api_key.strip() and config.llm_api_base.strip()):
+    if not is_llm_configured(config):
         return analyze_repo_heuristic(repo, health, requirement)
 
     tech_stack_hint = _detect_tech_stack(repo)
@@ -431,37 +446,29 @@ async def analyze_repository(
 {repo.readme_excerpt[:6500] or '无'}
 """
 
-    endpoint = config.llm_api_base.rstrip("/") + "/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {config.llm_api_key.strip()}",
-        "Content-Type": "application/json",
-    }
-    payload: dict[str, Any] = {
-        "model": config.llm_model.strip() or "gpt-4o-mini",
-        "temperature": 0.2,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
-
     fallback_reason = ""
     try:
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            resp = await client.post(endpoint, headers=headers, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-            parsed = _extract_json(content)
-            if isinstance(parsed, dict):
-                return _coerce_llm_analysis(parsed, repo, health, requirement)
-            fallback_reason = "LLM 未返回有效 JSON 结构，已降级为本地规则分析"
-    except httpx.HTTPStatusError as exc:
-        fallback_reason = f"LLM 接口返回 HTTP {exc.response.status_code}，已自动降级为本地规则分析"
-    except httpx.TimeoutException:
-        fallback_reason = "LLM 请求超时，已自动降级为本地规则分析"
-    except Exception as exc:
-        fallback_reason = f"LLM 调用异常（{type(exc).__name__}），已自动降级为本地规则分析"
+        content = await chat_completion(
+            config,
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+            timeout=45.0,
+            retries=1,
+        )
+        parsed = extract_json_object(content)
+        if isinstance(parsed, dict):
+            return _coerce_llm_analysis(parsed, repo, health, requirement)
+        fallback_reason = "LLM 未返回有效 JSON 结构，已降级为本地规则分析"
+    except LLMClientError as exc:
+        if exc.status_code:
+            fallback_reason = f"LLM 接口返回 HTTP {exc.status_code}，已自动降级为本地规则分析"
+        elif exc.is_timeout:
+            fallback_reason = "LLM 请求超时，已自动降级为本地规则分析"
+        else:
+            fallback_reason = f"LLM 调用异常（{exc}），已自动降级为本地规则分析"
 
     return analyze_repo_heuristic(repo, health, requirement, fallback_reason=fallback_reason)
 
@@ -477,7 +484,7 @@ async def answer_repo_question(
     """Answer a deep follow-up question about a repository using metadata, README, and fetched source files."""
     referenced = list(file_snippets.keys())
 
-    if config.llm_api_key.strip() and config.llm_api_base.strip():
+    if is_llm_configured(config):
         files_block = "\n\n".join(
             f"### 源码文件：{path}\n```\n{content[:4500]}\n```"
             for path, content in file_snippets.items()
@@ -503,37 +510,33 @@ async def answer_repo_question(
 【开发者追问】
 {question}
 """
-        endpoint = config.llm_api_base.rstrip("/") + "/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {config.llm_api_key.strip()}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": config.llm_model.strip() or "gpt-4o-mini",
-            "temperature": 0.25,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
         try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
-                resp = await client.post(endpoint, headers=headers, json=payload)
-                resp.raise_for_status()
-                answer_text = resp.json()["choices"][0]["message"]["content"].strip()
-                if answer_text:
-                    return RepoAskResponse(
-                        full_name=repo.full_name,
-                        question=question,
-                        answer=answer_text,
-                        referenced_files=referenced,
-                        analysis_mode="llm",
-                    )
+            answer_text = await chat_completion(
+                config,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.25,
+                timeout=45.0,
+                retries=1,
+            )
+            if answer_text:
+                return RepoAskResponse(
+                    full_name=repo.full_name,
+                    question=question,
+                    answer=answer_text,
+                    referenced_files=referenced,
+                    analysis_mode="llm",
+                )
             fallback_reason = "LLM 返回内容为空，已切回本地结构化检索回答"
-        except httpx.HTTPStatusError as exc:
-            fallback_reason = f"LLM 调用失败（HTTP {exc.response.status_code}），已切回本地结构化检索回答"
-        except Exception as exc:
-            fallback_reason = f"LLM 连接异常（{type(exc).__name__}），已切回本地结构化检索回答"
+        except LLMClientError as exc:
+            if exc.status_code:
+                fallback_reason = f"LLM 调用失败（HTTP {exc.status_code}），已切回本地结构化检索回答"
+            elif exc.is_timeout:
+                fallback_reason = "LLM 追问超时，已切回本地结构化检索回答"
+            else:
+                fallback_reason = f"LLM 连接异常（{exc}），已切回本地结构化检索回答"
     else:
         fallback_reason = ""
 
@@ -571,7 +574,7 @@ async def answer_repo_question(
         )
         answer_parts.append(f"- **建议优先阅读的模块**：{modules_hint}")
     answer_parts.append(
-        "- **提示**：当前处于本地规则模式。你可以在「技术栈与架构」标签中点选核心源码文件并配置 LLM Key，即可获得结合真实代码的深度回答。"
+        "- **提示**：当前处于本地规则模式。你可以在「技术栈与源码浏览」标签中点选核心源码文件并配置 LLM Key，即可获得结合真实代码的深度回答。"
     )
 
     return RepoAskResponse(

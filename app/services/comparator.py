@@ -6,11 +6,30 @@ import json
 import uuid
 from typing import Any
 
-import httpx
-
 from app.database import utc_now_iso
 from app.models import AnalyzedRepo, ComparisonReport, ComparisonRow, RuntimeConfig
-from app.services.query_planner import _extract_json
+from app.services.llm_client import (
+    LLMClientError,
+    chat_completion,
+    extract_json_object,
+    is_llm_configured,
+)
+
+
+def _sanitize_csv_cell(value: Any) -> Any:
+    """Prevent Excel/Sheets CSV formula injection on untrusted repo text."""
+    if not isinstance(value, str):
+        return value
+    if value and value[0] in {"=", "+", "-", "@", "\t", "\r"}:
+        # Keep pure negative numbers untouched
+        if value[0] == "-" and value[1:].replace(".", "", 1).isdigit():
+            return value
+        return "'" + value
+    return value
+
+
+def _escape_md_cell(text: str) -> str:
+    return text.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").strip()
 
 
 def _build_base_matrix(repos: list[AnalyzedRepo]) -> list[ComparisonRow]:
@@ -135,7 +154,7 @@ async def generate_comparison(
     mode = "heuristic"
     fallback_reason = ""
 
-    if config.llm_api_key.strip() and config.llm_api_base.strip():
+    if is_llm_configured(config):
         summary_payload = [
             {
                 "full_name": r.repo.full_name,
@@ -179,50 +198,46 @@ async def generate_comparison(
             f"候选项目分析数据：\n{json.dumps(summary_payload, ensure_ascii=False, indent=2)}"
         )
 
-        endpoint = config.llm_api_base.rstrip("/") + "/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {config.llm_api_key.strip()}",
-            "Content-Type": "application/json",
-        }
-        payload: dict[str, Any] = {
-            "model": config.llm_model.strip() or "gpt-4o-mini",
-            "temperature": 0.25,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
         try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
-                resp = await client.post(endpoint, headers=headers, json=payload)
-                resp.raise_for_status()
-                content = resp.json()["choices"][0]["message"]["content"]
-                parsed = _extract_json(content)
-                if isinstance(parsed, dict):
-                    if parsed.get("recommendation"):
-                        recommendation = str(parsed["recommendation"])
-                    if isinstance(parsed.get("best_for"), dict):
-                        for r in repos:
-                            if r.repo.full_name in parsed["best_for"]:
-                                best_for[r.repo.full_name] = str(parsed["best_for"][r.repo.full_name])
-                    for row in parsed.get("extra_rows") or []:
-                        if isinstance(row, dict) and row.get("dimension") and isinstance(row.get("values"), dict):
-                            matrix.append(
-                                ComparisonRow(
-                                    dimension=str(row["dimension"]),
-                                    values={
-                                        r.repo.full_name: str(row["values"].get(r.repo.full_name, "-"))
-                                        for r in repos
-                                    },
-                                )
+            content = await chat_completion(
+                config,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                temperature=0.25,
+                timeout=45.0,
+                retries=1,
+            )
+            parsed = extract_json_object(content)
+            if isinstance(parsed, dict):
+                if parsed.get("recommendation"):
+                    recommendation = str(parsed["recommendation"])
+                if isinstance(parsed.get("best_for"), dict):
+                    for r in repos:
+                        if r.repo.full_name in parsed["best_for"]:
+                            best_for[r.repo.full_name] = str(parsed["best_for"][r.repo.full_name])
+                for row in parsed.get("extra_rows") or []:
+                    if isinstance(row, dict) and row.get("dimension") and isinstance(row.get("values"), dict):
+                        matrix.append(
+                            ComparisonRow(
+                                dimension=str(row["dimension"]),
+                                values={
+                                    r.repo.full_name: str(row["values"].get(r.repo.full_name, "-"))
+                                    for r in repos
+                                },
                             )
-                    mode = "llm"
-                else:
-                    fallback_reason = "LLM 对比返回格式异常，已使用结构化规则对比"
-        except httpx.HTTPStatusError as exc:
-            fallback_reason = f"LLM 对比调用失败（HTTP {exc.response.status_code}），已使用结构化规则对比"
-        except Exception as exc:
-            fallback_reason = f"LLM 对比连接异常（{type(exc).__name__}），已使用结构化规则对比"
+                        )
+                mode = "llm"
+            else:
+                fallback_reason = "LLM 对比返回格式异常，已使用结构化规则对比"
+        except LLMClientError as exc:
+            if exc.status_code:
+                fallback_reason = f"LLM 对比调用失败（HTTP {exc.status_code}），已使用结构化规则对比"
+            elif exc.is_timeout:
+                fallback_reason = "LLM 对比请求超时，已使用结构化规则对比"
+            else:
+                fallback_reason = f"LLM 对比连接异常（{exc}），已使用结构化规则对比"
 
     return ComparisonReport(
         id=uuid.uuid4().hex[:12],
@@ -296,12 +311,12 @@ def render_repo_markdown(item: AnalyzedRepo) -> str:
 
 def render_comparison_markdown(report: ComparisonReport) -> str:
     names = report.repo_full_names
-    header = "| 对比维度 | " + " | ".join(names) + " |"
+    header = "| 对比维度 | " + " | ".join(_escape_md_cell(n) for n in names) + " |"
     sep = "| --- | " + " | ".join(["---"] * len(names)) + " |"
     rows = []
     for row in report.matrix:
-        vals = [row.values.get(name, "-").replace("|", "\\|").replace("\n", " ") for name in names]
-        rows.append(f"| **{row.dimension}** | " + " | ".join(vals) + " |")
+        vals = [_escape_md_cell(row.values.get(name, "-")) for name in names]
+        rows.append(f"| **{_escape_md_cell(row.dimension)}** | " + " | ".join(vals) + " |")
 
     lines = [
         "# 开源项目横向对比报告",
@@ -346,25 +361,24 @@ def render_batch_csv(items: list[AnalyzedRepo]) -> str:
         ]
     )
     for item in items:
-        writer.writerow(
-            [
-                item.repo.full_name,
-                item.repo.html_url,
-                item.analysis.match_score,
-                item.analysis.reference_type,
-                item.health.total_score,
-                item.health.grade,
-                item.repo.stars,
-                item.repo.forks,
-                item.repo.language,
-                item.health.license_type,
-                item.analysis.architecture.pattern,
-                ", ".join(item.analysis.architecture.tech_stack),
-                " / ".join(m.name for m in item.analysis.reusable_modules),
-                item.analysis.one_liner,
-                item.analysis.match_summary,
-            ]
-        )
+        row = [
+            item.repo.full_name,
+            item.repo.html_url,
+            item.analysis.match_score,
+            item.analysis.reference_type,
+            item.health.total_score,
+            item.health.grade,
+            item.repo.stars,
+            item.repo.forks,
+            item.repo.language,
+            item.health.license_type,
+            item.analysis.architecture.pattern,
+            ", ".join(item.analysis.architecture.tech_stack),
+            " / ".join(m.name for m in item.analysis.reusable_modules),
+            item.analysis.one_liner,
+            item.analysis.match_summary,
+        ]
+        writer.writerow([_sanitize_csv_cell(col) for col in row])
     return buf.getvalue()
 
 
@@ -379,11 +393,11 @@ def render_batch_markdown(requirement: str, items: list[AnalyzedRepo]) -> str:
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for idx, it in enumerate(items, 1):
-        mods = " / ".join(m.name for m in it.analysis.reusable_modules[:2]) or "-"
+        mods = _escape_md_cell(" / ".join(m.name for m in it.analysis.reusable_modules[:2]) or "-")
         lines.append(
-            f"| {idx} | [{it.repo.full_name}]({it.repo.html_url}) | {it.analysis.match_score} | "
-            f"{it.analysis.reference_type} | {it.health.total_score} ({it.health.grade}) | "
-            f"{it.repo.stars:,} | {it.health.license_type} | {it.analysis.architecture.pattern} | {mods} |"
+            f"| {idx} | [{_escape_md_cell(it.repo.full_name)}]({it.repo.html_url}) | {it.analysis.match_score} | "
+            f"{_escape_md_cell(it.analysis.reference_type)} | {it.health.total_score} ({_escape_md_cell(it.health.grade)}) | "
+            f"{it.repo.stars:,} | {_escape_md_cell(it.health.license_type)} | {_escape_md_cell(it.analysis.architecture.pattern)} | {mods} |"
         )
     lines.append("")
     for idx, it in enumerate(items, 1):

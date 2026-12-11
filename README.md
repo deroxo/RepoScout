@@ -60,21 +60,25 @@ pytest -v
 
 ```text
 ├── app/
-│   ├── main.py                      # FastAPI 入口与静态前端挂载
+│   ├── main.py                      # FastAPI 入口、安全响应头与静态前端挂载
 │   ├── config.py                    # 环境变量配置
 │   ├── models.py                    # Pydantic 领域与接口模型
-│   ├── database.py                  # SQLite 异步持久层（含 FTS5 索引与多视角历史）
+│   ├── database.py                  # SQLite 异步持久层（WAL + 写锁 + FTS5 索引与多视角历史）
 │   ├── api/
 │   │   └── routes.py                # REST API、SSE 流式检索、源码拉取、追问与批量导出
 │   └── services/
-│       ├── query_planner.py         # 需求拆解与 GitHub 检索词规划
-│       ├── github_crawler.py        # 省流异步 GitHub 爬虫（raw 优先 + 过滤非工程仓库）
+│       ├── llm_client.py            # 共享 OpenAI 兼容 LLM 客户端（重试、URL 校验与 JSON 提取）
+│       ├── query_planner.py         # 需求拆解与概念分组 GitHub 检索词规划
+│       ├── github_crawler.py        # 省流异步 GitHub 爬虫（raw 优先 + 429/403 限流识别 + 非工程过滤）
 │       ├── health_evaluator.py      # 客观健康度评估引擎
-│       ├── analyzer.py              # LLM 深度分析 + 本地规则引擎 + 源码追问 + 连通测试
+│       ├── analyzer.py              # LLM 深度分析 + 边界安全本地规则引擎 + 源码追问
 │       └── comparator.py            # 多项目横向对比矩阵与 Markdown / CSV 批量导出
 ├── web/
 │   ├── index.html                   # Web 工作台页面
-│   ├── css/styles.css               # 样式与响应式布局
-│   └── js/app.js                    # 前端交互、SSE 流控制、源码预览、Markdown 渲染
+│   ├── css/styles.css               # Architectural Blueprint 样式与响应式布局
+│   └── js/
+│       ├── app.js                   # 主工作台交互、SSE 流控制、源码树搜索、对比快选与快捷键
+│       ├── markdown.js              # 代码块安全 Markdown 与 GFM 表格渲染器
+│       └── custom-select.js         # 无障碍自定义浮层下拉组件
 └── tests/                           # 单元测试与 API 集成测试
 ```
