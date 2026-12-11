@@ -1,5 +1,6 @@
 import { escapeHtml, formatInlineMarkdown, renderCleanMarkdown } from "./markdown.js";
 import { closeActiveCustomSelect, enhanceCustomSelects } from "./custom-select.js";
+import { renderInteractiveMermaid } from "./mermaid-renderer.js";
 
 const state = {
   view: "discover",
@@ -18,6 +19,11 @@ const state = {
   qaHistory: [],
   repoAnalysisHistory: [],
   readmeRawMode: false,
+  diagramRawMode: false,
+  diagramMode: "architecture",
+  activeCodeGraph: null,
+  isBuildingGraph: false,
+  activeGraphSlice: null,
   isStreaming: false,
   abortController: null,
   config: null,
@@ -186,6 +192,8 @@ async function openSettingsModal() {
   state.lastFocusedEl = document.activeElement;
   $("settings-backdrop").classList.remove("is-hidden");
   $("settings-test-result").classList.add("is-hidden");
+  const mcpUrlEl = $("mcp-http-url");
+  if (mcpUrlEl) mcpUrlEl.textContent = `${window.location.origin}/mcp`;
   syncBodyScrollLock();
   $("settings-close").focus();
 
@@ -722,6 +730,16 @@ function createDossierRowHtml(item, showDelete) {
     .join("");
 
   const pushedText = h.days_since_push !== null ? `${h.days_since_push} 天前更新` : "近期更新";
+  const extScorecard = h.external && h.external.scorecard ? h.external.scorecard : null;
+  const extOd = h.external && h.external.opendigger ? h.external.opendigger : null;
+  const extMetaHtml = [
+    extScorecard ? `<span class="ext-pill">Scorecard ${extScorecard.score.toFixed(1)}/10</span>` : "",
+    extOd && extOd.bus_factor !== null && extOd.bus_factor !== undefined
+      ? `<span class="ext-pill">Bus Factor ${extOd.bus_factor}</span>`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("");
 
   return `
     <article class="dossier-row ${isSelected ? "is-selected" : ""}" data-full-name="${escapeHtml(r.full_name)}">
@@ -764,6 +782,7 @@ function createDossierRowHtml(item, showDelete) {
             <span>Forks ${formatStars(r.forks)}</span>
             <span>${escapeHtml(h.license_type)}</span>
             <span>${escapeHtml(pushedText)}</span>
+            ${extMetaHtml}
             ${item.user_note ? `<span>已写笔记</span>` : ""}
             ${stackTags ? `<span class="meta-stack">${stackTags}</span>` : ""}
           </div>
@@ -917,6 +936,11 @@ async function openDrawer(item) {
   state.qaHistory = [];
   state.repoAnalysisHistory = [];
   state.readmeRawMode = false;
+  state.diagramRawMode = false;
+  state.diagramMode = "architecture";
+  state.activeCodeGraph = null;
+  state.isBuildingGraph = false;
+  state.activeGraphSlice = null;
 
   const targetFullName = item.repo.full_name;
   $("drawer-title").textContent = targetFullName;
@@ -933,15 +957,131 @@ async function openDrawer(item) {
   syncBodyScrollLock();
   $("drawer-close").focus();
 
-  try {
-    const resp = await fetch(`/api/repos/${encodeRepoPath(targetFullName)}/history`);
-    if (resp.ok && state.activeDrawerRepo && state.activeDrawerRepo.repo.full_name === targetFullName) {
-      state.repoAnalysisHistory = await resp.json();
+  const repoPath = encodeRepoPath(targetFullName);
+  Promise.allSettled([
+    fetch(`/api/repos/${repoPath}/history`).then((r) => (r.ok ? r.json() : null)),
+    fetch(`/api/repos/${repoPath}/graph`).then((r) => (r.ok ? r.json() : null)),
+  ]).then(([histRes, graphRes]) => {
+    if (!state.activeDrawerRepo || state.activeDrawerRepo.repo.full_name !== targetFullName) return;
+    if (histRes.status === "fulfilled" && Array.isArray(histRes.value)) {
+      state.repoAnalysisHistory = histRes.value;
       if (state.activeDrawerTab === "ask") renderDrawerBody();
     }
-  } catch {
-    // ignore
+    if (graphRes.status === "fulfilled" && graphRes.value && graphRes.value.exists && graphRes.value.graph) {
+      state.activeCodeGraph = graphRes.value.graph;
+      if (state.activeDrawerTab === "architecture") renderDrawerBody();
+    }
+  });
+}
+
+function navigateToRepoPath(targetPath) {
+  const item = state.activeDrawerRepo;
+  if (!item) return;
+  const target = String(targetPath || "").trim().replace(/^\.\//, "");
+  if (!target || target === "/") {
+    switchDrawerTab("architecture");
+    return;
   }
+  const treePaths = item.repo.tree_paths || [];
+  const exactFile = treePaths.find((p) => !p.endsWith("/") && p === target);
+  if (exactFile) {
+    state.fileTreeQuery = "";
+    if (state.activeDrawerTab !== "architecture") {
+      switchDrawerTab("architecture");
+    }
+    previewRepoFile(exactFile).then(() => {
+      const viewer = document.querySelector(".source-viewer");
+      if (viewer) viewer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+  } else {
+    state.fileTreeQuery = target.replace(/^\/+|\/+$/g, "");
+    if (state.activeDrawerTab !== "architecture") {
+      switchDrawerTab("architecture");
+    } else {
+      renderDrawerBody();
+    }
+    const treeEl = document.querySelector(".file-tree-list");
+    if (treeEl) treeEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
+async function buildCodeGraph(forceRefresh = false) {
+  const item = state.activeDrawerRepo;
+  if (!item || state.isBuildingGraph) return;
+  const targetFullName = item.repo.full_name;
+  state.isBuildingGraph = true;
+  state.activeGraphSlice = null;
+  renderDrawerBody();
+  try {
+    const resp = await fetch(`/api/repos/${encodeRepoPath(targetFullName)}/graph`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force_refresh: forceRefresh, max_files: 24 }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "构建代码图谱失败");
+    if (state.activeDrawerRepo && state.activeDrawerRepo.repo.full_name === targetFullName) {
+      state.activeCodeGraph = data;
+      showToast(`代码图谱已就绪（${data.file_count} 文件 / ${data.symbol_count} 符号 / ${data.edge_count} 条依赖）`);
+    }
+  } catch (err) {
+    showToast(err.message || "构建代码图谱失败");
+  } finally {
+    state.isBuildingGraph = false;
+    if (state.activeDrawerRepo && state.activeDrawerRepo.repo.full_name === targetFullName) {
+      renderDrawerBody();
+    }
+  }
+}
+
+async function loadExtractionSlice(targetPath) {
+  const item = state.activeDrawerRepo;
+  if (!item) return;
+  const targetFullName = item.repo.full_name;
+  try {
+    const resp = await fetch(
+      `/api/repos/${encodeRepoPath(targetFullName)}/graph/slice?path=${encodeURIComponent(targetPath)}`
+    );
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "计算抽取依赖失败");
+    if (state.activeDrawerRepo && state.activeDrawerRepo.repo.full_name === targetFullName) {
+      state.activeGraphSlice = data;
+      renderDrawerBody();
+      const sliceCard = document.querySelector(".slice-result-card");
+      if (sliceCard) sliceCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  } catch (err) {
+    showToast(err.message || "抽取分析失败");
+  }
+}
+
+function renderMiniSparkBars(points, barColor = "#2563eb") {
+  if (!Array.isArray(points) || !points.length) {
+    return `<div class="spark-empty">暂无月度趋势</div>`;
+  }
+  const maxVal = Math.max(...points.map((p) => Number(p.value) || 0), 1);
+  const count = points.length;
+  const width = 180;
+  const height = 44;
+  const gap = 6;
+  const barW = Math.max(12, Math.floor((width - gap * (count - 1)) / count));
+  const barsSvg = points
+    .map((pt, idx) => {
+      const val = Number(pt.value) || 0;
+      const barH = Math.max(4, Math.round((val / maxVal) * (height - 8)));
+      const x = idx * (barW + gap);
+      const y = height - barH;
+      return `<g><title>${escapeHtml(pt.month)}: ${val}</title><rect x="${x}" y="${y}" width="${barW}" height="${barH}" rx="3" fill="${barColor}" opacity="${idx === count - 1 ? "1" : "0.42"}"/></g>`;
+    })
+    .join("");
+  const firstMonth = points[0].month.slice(2);
+  const lastMonth = points[count - 1].month.slice(2);
+  return `
+    <div class="spark-wrap">
+      <svg class="spark-svg" viewBox="0 0 ${count * barW + (count - 1) * gap} ${height}" aria-hidden="true">${barsSvg}</svg>
+      <div class="spark-axis"><span>${escapeHtml(firstMonth)}</span><span>${escapeHtml(lastMonth)}</span></div>
+    </div>
+  `;
 }
 
 function closeDrawer() {
@@ -959,6 +1099,8 @@ function switchDrawerTab(tabName) {
   document.querySelectorAll(".drawer-tab").forEach((t) => {
     t.classList.toggle("is-active", t.dataset.drawerTab === tabName);
   });
+  const body = $("drawer-body");
+  if (body) body.scrollTop = 0;
   renderDrawerBody();
 }
 
@@ -1116,23 +1258,7 @@ function renderDrawerBody() {
     `;
 
     body.querySelectorAll(".js-jump-path").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const target = (btn.dataset.path || "").trim();
-        if (!target || target === "/") {
-          switchDrawerTab("architecture");
-          return;
-        }
-        const treePaths = r.tree_paths || [];
-        const exactFile = treePaths.find((p) => !p.endsWith("/") && p === target);
-        if (exactFile) {
-          state.fileTreeQuery = "";
-          switchDrawerTab("architecture");
-          previewRepoFile(exactFile);
-        } else {
-          state.fileTreeQuery = target.replace(/^\/+|\/+$/g, "");
-          switchDrawerTab("architecture");
-        }
-      });
+      btn.addEventListener("click", () => navigateToRepoPath(btn.dataset.path));
     });
   } else if (state.activeDrawerTab === "architecture") {
     const arch = a.architecture;
@@ -1142,6 +1268,143 @@ function renderDrawerBody() {
       .slice(0, 6)
       .map(([k, v]) => `${k} ${((v / totalBytes) * 100).toFixed(1)}%`)
       .join(" / ");
+
+    const cg = state.activeCodeGraph;
+    const hasDepDiagram = Boolean(cg && cg.mermaid_dependency);
+    const activeDiagramMode = state.diagramMode === "dependency" && hasDepDiagram ? "dependency" : "architecture";
+    const activeDiagramCode =
+      activeDiagramMode === "dependency" ? cg.mermaid_dependency : arch.mermaid_diagram || "";
+    const activeNodePaths = activeDiagramMode === "dependency" ? {} : arch.diagram_node_paths || {};
+
+    const nodePathChips = Object.entries(arch.diagram_node_paths || {})
+      .slice(0, 8)
+      .map(
+        ([, p]) =>
+          `<button type="button" class="path-jump-btn js-diagram-jump" data-path="${escapeHtml(p)}">${escapeHtml(p)}</button>`
+      )
+      .join("");
+
+    let codeGraphHtml = "";
+    if (state.isBuildingGraph) {
+      codeGraphHtml = `
+        <div class="code-graph-card">
+          <div class="progress-status">
+            <span class="spinner"></span>
+            <span>正在通过 raw 通道免额度拉取核心源码并运行 Tree-sitter AST 图谱解析...</span>
+          </div>
+        </div>
+      `;
+    } else if (!cg) {
+      codeGraphHtml = `
+        <div class="code-graph-card code-graph-empty">
+          <div>
+            <strong>AST 模块依赖图谱（Tree-sitter + 本地 SQLite）</strong>
+            <p class="pane-sub" style="margin-top:4px;">按需解析仓库核心源码的类/函数符号与跨文件导入依赖，自动划分模块边界并计算模块抽取依赖切片（不消耗 GitHub API 额度）。</p>
+          </div>
+          <button type="button" class="btn btn-primary btn-xs" id="btn-build-graph">构建代码图谱</button>
+        </div>
+      `;
+    } else {
+      const communitiesHtml = (cg.communities || [])
+        .slice(0, 6)
+        .map(
+          (comm) => `
+            <div class="community-card">
+              <div class="community-head">
+                <div class="community-title">
+                  <code>${escapeHtml(comm.name)}</code>
+                  <span class="tree-count">${comm.files.length} 文件</span>
+                </div>
+                <div class="community-actions">
+                  <span class="cohesion-pill" title="社区内部边占比（越高表示模块越独立、越易单独抽取）">独立度 ${comm.cohesion_score}%</span>
+                  <button type="button" class="btn btn-outline btn-xs js-slice-target" data-path="${escapeHtml(comm.name)}">抽取分析</button>
+                </div>
+              </div>
+              ${
+                comm.key_symbols && comm.key_symbols.length
+                  ? `<div class="symbol-strip">${comm.key_symbols.map((s) => `<span class="stack-chip">${escapeHtml(s)}</span>`).join("")}</div>`
+                  : ""
+              }
+            </div>
+          `
+        )
+        .join("");
+
+      const hubsHtml = (cg.hub_files || [])
+        .slice(0, 6)
+        .map(
+          (fp) =>
+            `<button type="button" class="path-jump-btn js-slice-target" data-path="${escapeHtml(fp)}" title="点击分析该文件的抽取依赖边界">${escapeHtml(fp)}</button>`
+        )
+        .join("");
+
+      let sliceHtml = "";
+      if (state.activeGraphSlice) {
+        const sl = state.activeGraphSlice;
+        sliceHtml = `
+          <div class="slice-result-card">
+            <div class="slice-header">
+              <strong>模块抽取影响分析：<code>${escapeHtml(sl.target_path)}</code></strong>
+              ${
+                sl.recommended_bundle && sl.recommended_bundle.length
+                  ? `<button type="button" class="btn btn-primary btn-xs" id="btn-attach-slice-bundle">附加核心文件到 AI 追问 (${sl.recommended_bundle.length})</button>`
+                  : ""
+              }
+            </div>
+            <p class="slice-summary">${formatInlineMarkdown(sl.summary)}</p>
+            <div class="slice-cols">
+              <div>
+                <div class="slice-col-label">需一并带走的底层依赖 (${(sl.dependencies || []).length})</div>
+                <div class="slice-file-chips">
+                  ${
+                    (sl.dependencies || []).length
+                      ? sl.dependencies
+                          .slice(0, 8)
+                          .map((d) => `<button type="button" class="path-jump-btn js-diagram-jump" data-path="${escapeHtml(d)}">${escapeHtml(d)}</button>`)
+                          .join("")
+                      : `<span class="tree-count">无内部依赖</span>`
+                  }
+                </div>
+              </div>
+              <div>
+                <div class="slice-col-label">上游调用入口 (${(sl.dependents || []).length})</div>
+                <div class="slice-file-chips">
+                  ${
+                    (sl.dependents || []).length
+                      ? sl.dependents
+                          .slice(0, 8)
+                          .map((d) => `<button type="button" class="path-jump-btn js-diagram-jump" data-path="${escapeHtml(d)}">${escapeHtml(d)}</button>`)
+                          .join("")
+                      : `<span class="tree-count">无上游引用</span>`
+                  }
+                </div>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      codeGraphHtml = `
+        <div class="code-graph-card">
+          <div class="code-graph-head">
+            <div class="code-graph-stats">
+              <span class="ref-tag">${escapeHtml(cg.parser_engine)}</span>
+              <span><strong>${cg.file_count}</strong> 文件</span>
+              <span><strong>${cg.symbol_count}</strong> 符号</span>
+              <span><strong>${cg.edge_count}</strong> 依赖边</span>
+            </div>
+            <button type="button" class="btn btn-outline btn-xs" id="btn-rebuild-graph">重建图谱</button>
+          </div>
+          ${
+            hubsHtml
+              ? `<div class="hub-row"><span class="queries-label">核心枢纽文件（点击查抽取边界）：</span><div class="slice-file-chips">${hubsHtml}</div></div>`
+              : ""
+          }
+          <div class="community-grid">${communitiesHtml || "<div class='tree-count'>暂未提取到跨文件社区结构。</div>"}</div>
+          ${sliceHtml}
+        </div>
+      `;
+    }
 
     const qLower = state.fileTreeQuery.trim().toLowerCase();
     const allPaths = r.tree_paths || [];
@@ -1206,6 +1469,46 @@ function renderDrawerBody() {
         ${langText ? `<p style="margin-top:6px;font-size:12.5px;">语言占比：${escapeHtml(langText)}</p>` : ""}
       </div>
 
+      ${
+        activeDiagramCode
+          ? `<div class="detail-block">
+              <div class="diagram-toolbar">
+                <h3 style="margin:0;">交互式架构图${activeDiagramMode === "architecture" && Object.keys(activeNodePaths).length ? `<span class="diagram-hint">点击节点直达源码</span>` : ""}</h3>
+                <div class="pane-actions">
+                  ${
+                    hasDepDiagram
+                      ? `<button type="button" class="btn btn-outline btn-xs" id="btn-switch-diagram-mode">
+                          ${activeDiagramMode === "dependency" ? "切换分层架构图" : "切换 AST 依赖图"}
+                        </button>`
+                      : ""
+                  }
+                  <button type="button" class="btn btn-outline btn-xs" id="btn-toggle-diagram-raw">
+                    ${state.diagramRawMode ? "可视化视图" : "Mermaid 源码"}
+                  </button>
+                  <button type="button" class="btn btn-outline btn-xs" id="btn-copy-mermaid">复制 Mermaid</button>
+                </div>
+              </div>
+              <div class="diagram-card">
+                ${
+                  state.diagramRawMode
+                    ? `<pre class="diagram-code-pre">${escapeHtml(activeDiagramCode)}</pre>`
+                    : `<div class="mermaid-canvas" id="drawer-mermaid-canvas"></div>`
+                }
+                ${
+                  nodePathChips && activeDiagramMode === "architecture"
+                    ? `<div class="diagram-node-bar"><span class="queries-label">模块直达：</span><div class="slice-file-chips">${nodePathChips}</div></div>`
+                    : ""
+                }
+              </div>
+            </div>`
+          : ""
+      }
+
+      <div class="detail-block">
+        <h3>模块依赖图谱与抽取边界</h3>
+        ${codeGraphHtml}
+      </div>
+
       <div class="detail-block">
         <h3>技术栈</h3>
         <div class="meta-stack">
@@ -1233,6 +1536,60 @@ function renderDrawerBody() {
         </ul>
       </div>
     `;
+
+    if (activeDiagramCode && !state.diagramRawMode) {
+      const canvas = $("drawer-mermaid-canvas");
+      renderInteractiveMermaid(canvas, activeDiagramCode, activeNodePaths, (targetPath) => {
+        navigateToRepoPath(targetPath);
+      });
+    }
+
+    const toggleRawBtn = $("btn-toggle-diagram-raw");
+    if (toggleRawBtn) {
+      toggleRawBtn.addEventListener("click", () => {
+        state.diagramRawMode = !state.diagramRawMode;
+        renderDrawerBody();
+      });
+    }
+
+    const switchModeBtn = $("btn-switch-diagram-mode");
+    if (switchModeBtn) {
+      switchModeBtn.addEventListener("click", () => {
+        state.diagramMode = state.diagramMode === "dependency" ? "architecture" : "dependency";
+        renderDrawerBody();
+      });
+    }
+
+    const copyMermaidBtn = $("btn-copy-mermaid");
+    if (copyMermaidBtn && activeDiagramCode) {
+      copyMermaidBtn.addEventListener("click", () => {
+        copyTextToClipboard(activeDiagramCode, "已复制 Mermaid 架构图代码");
+      });
+    }
+
+    const buildBtn = $("btn-build-graph");
+    if (buildBtn) buildBtn.addEventListener("click", () => buildCodeGraph(false));
+
+    const rebuildBtn = $("btn-rebuild-graph");
+    if (rebuildBtn) rebuildBtn.addEventListener("click", () => buildCodeGraph(true));
+
+    body.querySelectorAll(".js-slice-target").forEach((btn) => {
+      btn.addEventListener("click", () => loadExtractionSlice(btn.dataset.path));
+    });
+
+    body.querySelectorAll(".js-diagram-jump").forEach((btn) => {
+      btn.addEventListener("click", () => navigateToRepoPath(btn.dataset.path));
+    });
+
+    const attachBundleBtn = $("btn-attach-slice-bundle");
+    if (attachBundleBtn && state.activeGraphSlice) {
+      attachBundleBtn.addEventListener("click", () => {
+        const bundle = state.activeGraphSlice.recommended_bundle || [];
+        state.attachedFiles = new Set(bundle.slice(0, 4));
+        showToast(`已附加 ${state.attachedFiles.size} 个依赖文件到 AI 追问`);
+        switchDrawerTab("ask");
+      });
+    }
 
     const filterInput = $("file-tree-filter");
     if (filterInput) {
@@ -1447,6 +1804,102 @@ function renderDrawerBody() {
       { label: "工程与维护", val: sub.maintenance },
       { label: "文档与合规治理", val: sub.governance },
     ];
+    const ext = h.external || null;
+    const sc = ext && ext.scorecard ? ext.scorecard : null;
+    const od = ext && ext.opendigger ? ext.opendigger : null;
+
+    let externalHtml = "";
+    if (sc || od) {
+      const scHtml = sc
+        ? `
+          <div class="ext-card">
+            <div class="ext-card-head">
+              <div>
+                <div class="ext-card-kicker">OpenSSF Scorecard</div>
+                <div class="ext-big-num">${sc.score.toFixed(1)}<span>/10</span></div>
+              </div>
+              <div class="ext-card-meta">
+                ${sc.date ? `<span>检测于 ${escapeHtml(sc.date)}</span>` : ""}
+                ${
+                  sc.source_url
+                    ? `<a class="link-btn" href="${escapeHtml(sc.source_url)}" target="_blank" rel="noopener noreferrer">查看完整报告</a>`
+                    : ""
+                }
+              </div>
+            </div>
+            ${
+              sc.checks && sc.checks.length
+                ? `<div class="scorecard-checks-grid">
+                    ${sc.checks
+                      .map((chk) => {
+                        const tone = chk.score >= 7 ? "is-good" : chk.score >= 4 ? "is-mid" : "is-bad";
+                        return `
+                          <div class="sc-check-item" title="${escapeHtml(chk.reason || chk.name)}">
+                            <span class="sc-check-name">${escapeHtml(chk.name)}</span>
+                            <span class="sc-check-score ${tone}">${chk.score}/10</span>
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                  </div>`
+                : ""
+            }
+          </div>
+        `
+        : "";
+
+      const odHtml = od
+        ? `
+          <div class="ext-card">
+            <div class="ext-card-head">
+              <div>
+                <div class="ext-card-kicker">OpenDigger 生态指标${od.latest_month ? ` · ${escapeHtml(od.latest_month)}` : ""}</div>
+                <div class="od-metrics-row">
+                  <div class="od-metric">
+                    <span class="od-label">OpenRank</span>
+                    <strong>${od.openrank !== null && od.openrank !== undefined ? od.openrank.toFixed(1) : "-"}</strong>
+                  </div>
+                  <div class="od-metric">
+                    <span class="od-label">Bus Factor（巴士系数）</span>
+                    <strong>${od.bus_factor !== null && od.bus_factor !== undefined ? od.bus_factor : "-"}</strong>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="od-trends-grid">
+              <div>
+                <div class="slice-col-label">近 6 个月 OpenRank 趋势</div>
+                ${renderMiniSparkBars(od.openrank_trend || [], "#2563eb")}
+              </div>
+              <div>
+                <div class="slice-col-label">近 6 个月 Bus Factor 趋势</div>
+                ${renderMiniSparkBars(od.bus_factor_trend || [], "#059669")}
+              </div>
+            </div>
+          </div>
+        `
+        : "";
+
+      externalHtml = `
+        <div class="detail-block">
+          <h3>外部权威安全与生态指标（零 GitHub API 额度）</h3>
+          <div class="ext-metrics-stack">
+            ${scHtml}
+            ${odHtml}
+          </div>
+        </div>
+      `;
+    } else {
+      externalHtml = `
+        <div class="detail-block">
+          <h3>外部权威安全与生态指标</h3>
+          <div class="ext-empty-note">
+            当前仓库暂未被 OpenSSF Scorecard / OpenDigger 公开收录，或为历史缓存记录；可点击顶部「刷新数据」重新拉取。
+          </div>
+        </div>
+      `;
+    }
+
     body.innerHTML = `
       <div class="detail-block">
         <h3>综合健康度 ${h.total_score}/100（${escapeHtml(h.grade)}）</h3>
@@ -1477,6 +1930,8 @@ function renderDrawerBody() {
           )
           .join("")}
       </div>
+
+      ${externalHtml}
 
       <div class="detail-block">
         <h3>正向健康信号</h3>
@@ -1962,6 +2417,43 @@ function init() {
   });
   $("settings-test-btn").addEventListener("click", testSettingsConnection);
   $("settings-form").addEventListener("submit", saveSettings);
+
+  const copyMcpHttpBtn = $("btn-copy-mcp-http");
+  if (copyMcpHttpBtn) {
+    copyMcpHttpBtn.addEventListener("click", () => {
+      const snippet = JSON.stringify(
+        {
+          mcpServers: {
+            reposcout: {
+              url: `${window.location.origin}/mcp`,
+            },
+          },
+        },
+        null,
+        2
+      );
+      copyTextToClipboard(snippet, "已复制 HTTP MCP 配置 JSON");
+    });
+  }
+
+  const copyMcpStdioBtn = $("btn-copy-mcp-stdio");
+  if (copyMcpStdioBtn) {
+    copyMcpStdioBtn.addEventListener("click", () => {
+      const snippet = JSON.stringify(
+        {
+          mcpServers: {
+            reposcout: {
+              command: "python3",
+              args: ["-m", "app.mcp_server"],
+            },
+          },
+        },
+        null,
+        2
+      );
+      copyTextToClipboard(snippet, "已复制 Stdio MCP 配置 JSON");
+    });
+  }
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {

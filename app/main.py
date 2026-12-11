@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.routes import router as api_router
 from app.config import settings
 from app.database import db
+from app.mcp_server import mcp_router
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
@@ -24,7 +25,7 @@ async def lifespan(_: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(
         title="RepoScout — GitHub 开源项目需求洞察与参考分析引擎",
-        version="0.1.0",
+        version="0.3.0",
         lifespan=lifespan,
     )
 
@@ -45,6 +46,7 @@ def create_app() -> FastAPI:
         return response
 
     app.include_router(api_router)
+    app.include_router(mcp_router)
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")

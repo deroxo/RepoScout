@@ -6,6 +6,7 @@ from typing import Any
 
 from app.models import (
     ArchitectureSummary,
+    CodeGraphSummary,
     HealthReport,
     RepoAnalysis,
     RepoAskResponse,
@@ -181,6 +182,294 @@ def _extract_readme_features(readme: str, description: str) -> list[str]:
     return features[:6]
 
 
+_LAYER_RULES: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("entry", ("web", "frontend", "client", "ui", "cli", "cmd", "pages", "views"), "前端 / 交互入口"),
+    ("api", ("api", "routes", "routers", "controllers", "handlers", "endpoints", "graphql", "mcp"), "API 与路由层"),
+    (
+        "core",
+        (
+            "services",
+            "service",
+            "core",
+            "engine",
+            "agents",
+            "agent",
+            "rag",
+            "workflow",
+            "workflows",
+            "plugins",
+            "plugin",
+            "workers",
+            "worker",
+            "scheduler",
+            "crawler",
+            "crawlers",
+            "scraper",
+            "auth",
+            "rbac",
+            "domain",
+            "usecases",
+            "internal",
+            "pkg",
+            "lib",
+            "src",
+            "app",
+        ),
+        "核心业务与引擎层",
+    ),
+    ("data", ("db", "database", "models", "model", "schemas", "storage", "repositories", "prisma", "migrations"), "数据与模型层"),
+    ("infra", ("tests", "test", "__tests__", "docker", "deploy", "k8s", "charts", "scripts", "docs"), "测试与工程支撑"),
+)
+
+
+def _clean_mermaid_label(text: str, max_len: int = 44) -> str:
+    cleaned = re.sub(r'["`<>[\]{}\r\n]+', " ", str(text or ""))
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned or "Module"
+
+
+def _resolve_tree_path(candidate: str, tree_paths: list[str]) -> str | None:
+    clean = candidate.strip().strip("`'\"").lstrip("./")
+    if not clean or not tree_paths:
+        return None
+    if clean in tree_paths:
+        return clean
+    if f"{clean}/" in tree_paths:
+        return f"{clean}/"
+    lower_map = {p.lower(): p for p in tree_paths}
+    if clean.lower() in lower_map:
+        return lower_map[clean.lower()]
+    if f"{clean.lower()}/" in lower_map:
+        return lower_map[f"{clean.lower()}/"]
+    # Prefix match for directory hints
+    clean_no_slash = clean.rstrip("/").lower()
+    for path in tree_paths:
+        if path.rstrip("/").lower() == clean_no_slash:
+            return path
+    return None
+
+
+def build_heuristic_mermaid_diagram(
+    repo: RepoMetadata,
+    tech_stack: list[str],
+    entry_points: list[str],
+    key_dirs: list[str],
+) -> tuple[str, dict[str, str]]:
+    """Build a guaranteed-valid, clickable flowchart LR from real repository paths."""
+    node_paths: dict[str, str] = {}
+    layers: dict[str, list[tuple[str, str, str]]] = {
+        "entry": [],
+        "api": [],
+        "core": [],
+        "data": [],
+        "infra": [],
+    }
+    used_paths: set[str] = set()
+    node_idx = 0
+
+    def _next_id(prefix: str) -> str:
+        nonlocal node_idx
+        node_idx += 1
+        return f"{prefix}_{node_idx}"
+
+    # 1. Place entry point files first if present
+    for ep in entry_points[:2]:
+        if ep in used_paths:
+            continue
+        low = ep.lower()
+        if "docker" in low or "makefile" in low:
+            continue
+        nid = _next_id("N_ENT")
+        layers["entry"].append((nid, f"入口 {ep}", ep))
+        node_paths[nid] = ep
+        used_paths.add(ep)
+
+    # 2. Classify real directories and meaningful files into architectural layers
+    dir_paths = [p for p in repo.tree_paths if p.endswith("/") and not p.startswith(".")]
+    file_paths = [p for p in repo.tree_paths if not p.endswith("/") and not p.startswith(".")]
+    non_core_ancestors = {"docs", "doc", "examples", "example", "samples", "demo", "tests", "test", "__tests__", "benchmarks", "fixtures"}
+    doc_extensions = (".md", ".rst", ".txt", ".adoc", ".html", ".png", ".svg")
+
+    def _classify_segment(path: str) -> tuple[str, str] | None:
+        parts = [seg.lower() for seg in path.strip("/").split("/") if seg]
+        if not parts:
+            return None
+        leaf = parts[-1]
+        leaf_stem = leaf.rsplit(".", 1)[0]
+        tokens = set(re.split(r"[-_.\s]+", leaf_stem))
+        for layer_key, keywords, _ in _LAYER_RULES:
+            if leaf_stem in keywords or (tokens & set(keywords)):
+                # Skip subdirectories living under docs/examples/tests for functional layers
+                if layer_key != "infra" and (set(parts[:-1]) & non_core_ancestors):
+                    return None
+                hint = DIR_MODULE_HINTS.get(leaf_stem)
+                label = hint[0] if hint else leaf
+                return layer_key, label
+        return None
+
+    # Prefer depth <= 2 directories for clean architecture overview
+    for path in sorted(dir_paths, key=lambda p: (p.count("/"), len(p))):
+        if path in used_paths:
+            continue
+        matched = _classify_segment(path)
+        if not matched:
+            continue
+        layer_key, base_label = matched
+        max_per_layer = 3 if layer_key == "core" else 2
+        if len(layers[layer_key]) >= max_per_layer:
+            continue
+        nid = _next_id(f"N_{layer_key[:3].upper()}")
+        layers[layer_key].append((nid, f"{base_label} ({path})", path))
+        node_paths[nid] = path
+        used_paths.add(path)
+
+    # Check key data/model/config source files if data layer is empty
+    if not layers["data"]:
+        for fp in file_paths:
+            if fp in used_paths:
+                continue
+            low = fp.lower()
+            parts = low.split("/")
+            if low.endswith(doc_extensions) or (set(parts[:-1]) & non_core_ancestors):
+                continue
+            if any(kw in low for kw in ("database", "models.", "schema", "store", "db.", "prisma", "sqlite")):
+                nid = _next_id("N_DAT")
+                layers["data"].append((nid, f"数据模型 ({fp})", fp))
+                node_paths[nid] = fp
+                used_paths.add(fp)
+                if len(layers["data"]) >= 2:
+                    break
+
+    # Check infra files (Dockerfile / compose / workflows) if infra layer is empty
+    if not layers["infra"]:
+        for fp in repo.tree_paths:
+            if fp in used_paths:
+                continue
+            low = fp.lower()
+            if "dockerfile" in low or "docker-compose" in low or ".github/workflows" in low:
+                nid = _next_id("N_INF")
+                layers["infra"].append((nid, f"部署与 CI ({fp})", fp))
+                node_paths[nid] = fp
+                used_paths.add(fp)
+                break
+
+    # Fallback: populate core layer with remaining key_dirs or root source files
+    if not layers["core"]:
+        for kd in key_dirs[:3]:
+            if kd not in used_paths:
+                nid = _next_id("N_COR")
+                layers["core"].append((nid, f"核心模块 ({kd})", kd))
+                node_paths[nid] = kd
+                used_paths.add(kd)
+    if not any(layers.values()):
+        for fp in file_paths[:4]:
+            nid = _next_id("N_COR")
+            layers["core"].append((nid, fp, fp))
+            node_paths[nid] = fp
+            used_paths.add(fp)
+
+    lines: list[str] = ["flowchart LR"]
+    repo_label = _clean_mermaid_label(repo.name or repo.full_name, 32)
+    lines.append(f'  ROOT["{repo_label}"]')
+
+    ordered_non_empty: list[tuple[str, str, list[tuple[str, str, str]]]] = []
+    layer_titles = {k: title for k, _, title in _LAYER_RULES}
+    for key in ("entry", "api", "core", "data", "infra"):
+        nodes = layers[key]
+        if nodes:
+            ordered_non_empty.append((key, layer_titles[key], nodes))
+
+    for key, title, nodes in ordered_non_empty:
+        lines.append(f'  subgraph SG_{key.upper()}["{_clean_mermaid_label(title, 28)}"]')
+        for nid, label, _ in nodes:
+            lines.append(f'    {nid}["{_clean_mermaid_label(label, 42)}"]')
+        lines.append("  end")
+
+    # Connect ROOT -> first layer, then chain layers cleanly (entry -> api -> core -> data)
+    flow_layers = [entry for entry in ordered_non_empty if entry[0] != "infra"]
+    infra_layer = next((entry for entry in ordered_non_empty if entry[0] == "infra"), None)
+
+    if flow_layers:
+        for nid, _, _ in flow_layers[0][2]:
+            lines.append(f"  ROOT --> {nid}")
+        for idx in range(len(flow_layers) - 1):
+            src_nodes = flow_layers[idx][2]
+            dst_nodes = flow_layers[idx + 1][2]
+            # Keep edge count crisp and readable
+            for s_idx, (s_id, _, _) in enumerate(src_nodes):
+                if len(src_nodes) == 1:
+                    for d_id, _, _ in dst_nodes:
+                        lines.append(f"  {s_id} --> {d_id}")
+                else:
+                    target_id = dst_nodes[min(s_idx, len(dst_nodes) - 1)][0]
+                    lines.append(f"  {s_id} --> {target_id}")
+        if infra_layer:
+            anchor = flow_layers[-1][2][0][0]
+            for i_id, _, _ in infra_layer[2]:
+                lines.append(f"  {anchor} -.-> {i_id}")
+    elif infra_layer:
+        for i_id, _, _ in infra_layer[2]:
+            lines.append(f"  ROOT --> {i_id}")
+    else:
+        stack_label = _clean_mermaid_label(", ".join(tech_stack[:3]) or "Source", 36)
+        lines.append(f'  STACK["{stack_label}"]')
+        lines.append("  ROOT --> STACK")
+
+    return "\n".join(lines), node_paths
+
+
+def sanitize_mermaid_diagram(
+    raw_diagram: Any,
+    raw_node_paths: Any,
+    tree_paths: list[str],
+    fallback_diagram: str,
+    fallback_paths: dict[str, str],
+) -> tuple[str, dict[str, str]]:
+    """Validate and sanitize LLM-generated Mermaid diagram and bind node IDs to real repo paths."""
+    if not isinstance(raw_diagram, str) or not raw_diagram.strip():
+        return fallback_diagram, fallback_paths
+
+    text = raw_diagram.strip()
+    # Strip fenced markdown wrappers if present
+    fence_match = re.match(r"^```(?:mermaid)?\s*\n([\s\S]*?)\n?```$", text, re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    first_line = text.splitlines()[0].strip() if text.splitlines() else ""
+    if not re.match(r"^(flowchart|graph)\s+(TD|TB|LR|RL|BT)\b", first_line):
+        return fallback_diagram, fallback_paths
+
+    if not any(arrow in text for arrow in ("-->", "---", "-.->", "==>")):
+        return fallback_diagram, fallback_paths
+
+    # Remove potentially unsafe directives (click/href/javascript)
+    safe_lines: list[str] = []
+    for line in text.splitlines():
+        low = line.strip().lower()
+        if low.startswith("click ") or "javascript:" in low or "<script" in low:
+            continue
+        safe_lines.append(line.rstrip())
+    cleaned_diagram = "\n".join(safe_lines).strip()
+    if len(safe_lines) < 2 or len(cleaned_diagram) > 3500:
+        return fallback_diagram, fallback_paths
+
+    validated_paths: dict[str, str] = {}
+    if isinstance(raw_node_paths, dict):
+        for raw_id, raw_path in raw_node_paths.items():
+            nid = str(raw_id).strip()
+            if not re.match(r"^[A-Za-z][A-Za-z0-9_-]{0,40}$", nid):
+                continue
+            if nid not in cleaned_diagram:
+                continue
+            resolved = _resolve_tree_path(str(raw_path or ""), tree_paths)
+            if resolved:
+                validated_paths[nid] = resolved
+
+    return cleaned_diagram, validated_paths
+
+
 def _infer_architecture(repo: RepoMetadata, tech_stack: list[str]) -> ArchitectureSummary:
     top_dirs = [p.rstrip("/") for p in repo.tree_paths if p.endswith("/") and "/" not in p.rstrip("/")]
     root_files = [p for p in repo.tree_paths if not p.endswith("/") and "/" not in p]
@@ -236,6 +525,13 @@ def _infer_architecture(repo: RepoMetadata, tech_stack: list[str]) -> Architectu
     if not tradeoffs:
         tradeoffs.append("业务定制时仍需结合自身数据模型与权限体系做适配")
 
+    mermaid_diagram, diagram_node_paths = build_heuristic_mermaid_diagram(
+        repo,
+        tech_stack,
+        entry_candidates,
+        key_dirs,
+    )
+
     return ArchitectureSummary(
         pattern=pattern,
         tech_stack=tech_stack,
@@ -243,6 +539,8 @@ def _infer_architecture(repo: RepoMetadata, tech_stack: list[str]) -> Architectu
         key_directories=key_dirs,
         strengths=strengths[:4],
         tradeoffs=tradeoffs[:4],
+        mermaid_diagram=mermaid_diagram,
+        diagram_node_paths=diagram_node_paths,
     )
 
 
@@ -378,6 +676,41 @@ async def test_llm_connection(config: RuntimeConfig) -> tuple[bool | None, str]:
         return False, f"无法连接 LLM 接口：{exc}"
 
 
+def _format_external_health_line(health: HealthReport) -> str:
+    ext = health.external
+    if ext is None:
+        return "无"
+    parts: list[str] = []
+    if ext.scorecard is not None:
+        parts.append(f"OpenSSF Scorecard {ext.scorecard.score:.1f}/10")
+    if ext.opendigger is not None:
+        if ext.opendigger.openrank is not None:
+            parts.append(f"OpenRank {ext.opendigger.openrank:.1f}")
+        if ext.opendigger.bus_factor is not None:
+            parts.append(f"Bus Factor {ext.opendigger.bus_factor}")
+    return " | ".join(parts) if parts else "无"
+
+
+def _format_code_graph_context(code_graph: CodeGraphSummary | None) -> str:
+    if code_graph is None or not code_graph.nodes:
+        return ""
+    lines = [
+        f"【AST 代码依赖图谱（{code_graph.parser_engine}，共解析 {code_graph.file_count} 文件 / {code_graph.symbol_count} 符号 / {code_graph.edge_count} 条依赖边）】",
+    ]
+    if code_graph.hub_files:
+        lines.append("核心枢纽文件：" + "、".join(code_graph.hub_files[:6]))
+    if code_graph.communities:
+        comm_strs = [
+            f"{c.name}({len(c.files)}文件, 独立度{c.cohesion_score}%, 核心符号: {', '.join(c.key_symbols[:4]) or '-'})"
+            for c in code_graph.communities[:6]
+        ]
+        lines.append("模块社区边界：" + "；".join(comm_strs))
+    if code_graph.edges:
+        edge_strs = [f"{e.source} -> {e.target}" for e in code_graph.edges[:18]]
+        lines.append("关键依赖边：\n" + "\n".join(f"  - {s}" for s in edge_strs))
+    return "\n".join(lines)
+
+
 async def analyze_repository(
     repo: RepoMetadata,
     health: HealthReport,
@@ -393,6 +726,7 @@ async def analyze_repository(
         f"### {fname}\n{content[:1200]}" for fname, content in list(repo.manifests.items())[:2]
     )
     tree_snippet = "\n".join(repo.tree_paths[:110])
+    ext_line = _format_external_health_line(health)
 
     system_prompt = """你是一位资深系统架构师与开源技术选型专家。
 请根据用户的真实业务/技术需求，深入分析这个 GitHub 开源仓库，判断它能否直接满足需求，或者有哪些具体功能、业务模块、架构设计可供参考复用。
@@ -417,9 +751,13 @@ async def analyze_repository(
     "entry_points": ["关键入口文件"],
     "key_directories": ["核心目录说明，如 src/services/ - 核心业务层"],
     "strengths": ["架构优点1", "架构优点2"],
-    "tradeoffs": ["局限/取舍1", "局限/取舍2"]
+    "tradeoffs": ["局限/取舍1", "局限/取舍2"],
+    "mermaid_diagram": "标准 Mermaid flowchart LR 代码（不要包含 markdown 代码块围栏，5-9个节点，节点ID用简洁英文如 N_API，标签用双引号包裹不含HTML标签，不要使用 click 指令）",
+    "diagram_node_paths": {
+      "N_API": "目录树中真实存在的目录或文件路径（例如 app/api/ 或 app/main.py）"
+    }
   },
-  "adoption_risks": ["采用或参考时的潜在风险与注意事项，如协议、复杂度、维护状态等"]
+  "adoption_risks": ["采用或参考时的潜在风险与注意事项，如协议、复杂度、维护状态、安全评分等"]
 }"""
 
     user_prompt = f"""【用户需求】
@@ -435,6 +773,7 @@ async def analyze_repository(
 - License：{repo.license_spdx or repo.license_name or '未声明'} | Archived：{repo.is_archived}
 - 最近推送：{repo.pushed_at} | 近30天提交数：{repo.recent_commits_30d} | 最新版本：{repo.latest_release}
 - 客观健康度评分：{health.total_score}/100（{health.grade}）
+- 外部权威安全与生态指标：{ext_line}
 
 【目录结构（节选）】
 {tree_snippet or '无'}
@@ -480,9 +819,12 @@ async def answer_repo_question(
     question: str,
     file_snippets: dict[str, str],
     config: RuntimeConfig,
+    *,
+    code_graph: CodeGraphSummary | None = None,
 ) -> RepoAskResponse:
-    """Answer a deep follow-up question about a repository using metadata, README, and fetched source files."""
+    """Answer a deep follow-up question about a repository using metadata, README, code graph, and fetched source files."""
     referenced = list(file_snippets.keys())
+    graph_context = _format_code_graph_context(code_graph)
 
     if is_llm_configured(config):
         files_block = "\n\n".join(
@@ -491,8 +833,8 @@ async def answer_repo_question(
         )
         system_prompt = (
             "你是一位资深系统架构师，正在帮开发者深入解读一个 GitHub 开源项目以便借鉴其业务模块或做二次开发。"
-            "请结合仓库结构、README 以及用户选中的源码文件内容，用清晰、务实的中文直接回答问题。"
-            "回答时尽量引用具体的文件路径、模块边界和落地建议，避免空泛套话。"
+            "请结合仓库结构、AST 代码依赖图谱、README 以及用户选中的源码文件内容，用清晰、务实的中文直接回答问题。"
+            "回答时尽量引用具体的文件路径、类/函数符号、模块边界与依赖关系，避免空泛套话。"
         )
         user_prompt = f"""【目标仓库】{repo.full_name}（{repo.description}）
 【技术栈】{', '.join(analysis.architecture.tech_stack)}
@@ -501,6 +843,8 @@ async def answer_repo_question(
 
 【目录树（节选）】
 {chr(10).join(repo.tree_paths[:100])}
+
+{graph_context}
 
 【README（节选）】
 {repo.readme_excerpt[:4000]}
@@ -565,6 +909,27 @@ async def answer_repo_question(
     ]
     if matching_paths:
         answer_parts.append("- **与你问题最相关的目录/文件**：" + "、".join(f"`{p}`" for p in matching_paths))
+    if code_graph is not None and code_graph.nodes:
+        matched_nodes = [
+            n
+            for n in code_graph.nodes
+            if any(
+                t in n.file_path.lower() or any(t in sym.name.lower() for sym in n.symbols)
+                for t in q_terms
+            )
+        ][:4]
+        if matched_nodes:
+            graph_hits = []
+            for n in matched_nodes:
+                syms = ", ".join(s.name for s in n.symbols[:4]) or "无显式符号"
+                deps = [e.target for e in code_graph.edges if e.source == n.file_path][:3]
+                dep_txt = f"；依赖 {', '.join(f'`{d}`' for d in deps)}" if deps else ""
+                graph_hits.append(f"`{n.file_path}`（符号：{syms}{dep_txt}）")
+            answer_parts.append("- **代码图谱命中的符号与依赖**：" + "；".join(graph_hits))
+        elif code_graph.hub_files:
+            answer_parts.append(
+                "- **代码图谱识别的核心枢纽文件**：" + "、".join(f"`{f}`" for f in code_graph.hub_files[:4])
+            )
     if snippet_hits:
         answer_parts.append("- **选中源码分析**：\n" + "\n".join(snippet_hits))
     else:
@@ -574,7 +939,7 @@ async def answer_repo_question(
         )
         answer_parts.append(f"- **建议优先阅读的模块**：{modules_hint}")
     answer_parts.append(
-        "- **提示**：当前处于本地规则模式。你可以在「技术栈与源码浏览」标签中点选核心源码文件并配置 LLM Key，即可获得结合真实代码的深度回答。"
+        "- **提示**：当前处于本地规则模式。你可以在「技术栈与源码浏览」标签中构建代码图谱、点选核心源码文件并配置 LLM Key，即可获得结合真实代码的深度回答。"
     )
 
     return RepoAskResponse(
@@ -619,6 +984,13 @@ def _coerce_llm_analysis(
         modules = fallback.reusable_modules
 
     arch_raw = parsed.get("architecture") if isinstance(parsed.get("architecture"), dict) else {}
+    mermaid_diagram, diagram_node_paths = sanitize_mermaid_diagram(
+        arch_raw.get("mermaid_diagram"),
+        arch_raw.get("diagram_node_paths"),
+        repo.tree_paths,
+        fallback.architecture.mermaid_diagram,
+        fallback.architecture.diagram_node_paths,
+    )
     architecture = ArchitectureSummary(
         pattern=str(arch_raw.get("pattern") or fallback.architecture.pattern),
         tech_stack=[str(x) for x in (arch_raw.get("tech_stack") or fallback.architecture.tech_stack)][:12],
@@ -626,6 +998,8 @@ def _coerce_llm_analysis(
         key_directories=[str(x) for x in (arch_raw.get("key_directories") or fallback.architecture.key_directories)][:10],
         strengths=[str(x) for x in (arch_raw.get("strengths") or fallback.architecture.strengths)][:5],
         tradeoffs=[str(x) for x in (arch_raw.get("tradeoffs") or fallback.architecture.tradeoffs)][:5],
+        mermaid_diagram=mermaid_diagram,
+        diagram_node_paths=diagram_node_paths,
     )
 
     return RepoAnalysis(

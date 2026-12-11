@@ -16,11 +16,13 @@ from app.models import (
     AnalysisHistoryItem,
     AnalyzedRepo,
     BookmarkToggleRequest,
+    CodeGraphSummary,
     CompareRequest,
     ComparisonReport,
     ConnectionTestRequest,
     ConnectionTestResponse,
     DirectAnalyzeRequest,
+    ExtractionSliceResponse,
     FileContentResponse,
     NoteUpdateRequest,
     PublicRuntimeConfig,
@@ -34,8 +36,10 @@ from app.models import (
 from app.services.analyzer import (
     analyze_repository,
     answer_repo_question,
+    build_heuristic_mermaid_diagram,
     test_llm_connection,
 )
+from app.services.code_graph import build_repo_code_graph, compute_extraction_slice
 from app.services.comparator import (
     generate_comparison,
     render_batch_csv,
@@ -43,6 +47,7 @@ from app.services.comparator import (
     render_comparison_markdown,
     render_repo_markdown,
 )
+from app.services.external_metrics import fetch_external_health_metrics
 from app.services.github_crawler import (
     GitHubCrawler,
     GitHubRateLimitError,
@@ -53,6 +58,24 @@ from app.services.llm_client import is_llm_configured
 from app.services.query_planner import plan_github_queries
 
 router = APIRouter(prefix="/api", tags=["reposcout"])
+
+
+class BuildGraphRequest(BaseModel):
+    force_refresh: bool = False
+    max_files: int = Field(default=24, ge=4, le=40)
+
+
+def _ensure_architecture_diagram(item: AnalyzedRepo) -> AnalyzedRepo:
+    if not item.analysis.architecture.mermaid_diagram:
+        diagram, node_paths = build_heuristic_mermaid_diagram(
+            item.repo,
+            item.analysis.architecture.tech_stack,
+            item.analysis.architecture.entry_points,
+            item.analysis.architecture.key_directories,
+        )
+        item.analysis.architecture.mermaid_diagram = diagram
+        item.analysis.architecture.diagram_node_paths = node_paths
+    return item
 
 # Short-lived in-memory cache for /api/health GitHub rate-limit probe (avoids slow network stalls)
 _rate_limit_cache: dict[str, Any] = {"ts": 0.0, "token_hash": "", "data": None}
@@ -116,6 +139,10 @@ async def get_health(refresh_quota: bool = False) -> dict:
         "config": public_cfg.model_dump(),
         "github_rate_limit": rate_limit,
         "stats": stats,
+        "mcp": {
+            "endpoint": "/mcp",
+            "stdio": "python3 -m app.mcp_server",
+        },
     }
 
 
@@ -236,7 +263,7 @@ async def discover_repositories_stream(body: SearchRequest, request: Request) ->
                     {
                         "step": "crawling",
                         "total": len(candidates),
-                        "message": f"召回 {len(candidates)} 个候选工程项目，正在并发爬取 README、目录树、依赖与健康度指标...",
+                        "message": f"召回 {len(candidates)} 个候选工程项目，正在并发爬取 README、目录树、OpenSSF/OpenDigger 指标...",
                     },
                 )
 
@@ -251,8 +278,11 @@ async def discover_repositories_stream(body: SearchRequest, request: Request) ->
                         if cached and is_cache_fresh(cached[0].crawled_at, body.cache_ttl_hours):
                             repo_meta, health_report = cached[0], cached[1]
                         else:
-                            repo_meta = await crawler.fetch_repository_details(full_name, base_item=raw_item)
-                            health_report = evaluate_health(repo_meta)
+                            repo_meta, ext_metrics = await asyncio.gather(
+                                crawler.fetch_repository_details(full_name, base_item=raw_item),
+                                fetch_external_health_metrics(full_name),
+                            )
+                            health_report = evaluate_health(repo_meta, external=ext_metrics)
 
                         analysis = await analyze_repository(
                             repo_meta,
@@ -267,7 +297,7 @@ async def discover_repositories_stream(body: SearchRequest, request: Request) ->
                             requirement=body.requirement,
                         )
                         assert saved is not None
-                        return saved
+                        return _ensure_architecture_diagram(saved)
 
                 tasks = [asyncio.create_task(_process_one(item)) for item in candidates]
                 completed = 0
@@ -378,16 +408,20 @@ async def analyze_direct_repos(body: DirectAnalyzeRequest, response: Response) -
                 if cached and is_cache_fresh(cached[0].crawled_at, 24):
                     repo_meta, health_report = cached[0], cached[1]
                 else:
-                    repo_meta = await crawler.fetch_repository_details(full_name)
-                    health_report = evaluate_health(repo_meta)
+                    repo_meta, ext_metrics = await asyncio.gather(
+                        crawler.fetch_repository_details(full_name),
+                        fetch_external_health_metrics(full_name),
+                    )
+                    health_report = evaluate_health(repo_meta, external=ext_metrics)
 
                 analysis = await analyze_repository(repo_meta, health_report, body.requirement, cfg)
-                return await db.upsert_repository(
+                saved = await db.upsert_repository(
                     repo_meta,
                     health_report,
                     analysis=analysis,
                     requirement=body.requirement,
                 )
+                return _ensure_architecture_diagram(saved) if saved else None
 
         outcomes = await asyncio.gather(*(_analyze_one(fn) for fn in normalized), return_exceptions=True)
 
@@ -474,7 +508,7 @@ async def list_repos(
     sort_by: Literal["updated", "match", "health", "stars"] = "updated",
     limit: int = Query(default=100, ge=1, le=200),
 ) -> list[AnalyzedRepo]:
-    return await db.list_repositories(
+    items = await db.list_repositories(
         bookmarked_only=bookmarked_only,
         query=q,
         language=language,
@@ -482,6 +516,7 @@ async def list_repos(
         sort_by=sort_by,
         limit=limit,
     )
+    return [_ensure_architecture_diagram(it) for it in items]
 
 
 @router.get("/repos/{owner}/{repo}", response_model=AnalyzedRepo)
@@ -491,15 +526,17 @@ async def get_repo(owner: str, repo: str) -> AnalyzedRepo:
     if not cached or not cached[2]:
         raise HTTPException(status_code=404, detail="项目尚未在本地分析库中")
     meta, health, analysis, bookmarked, req, user_note, user_tags = cached
-    return AnalyzedRepo(
-        repo=meta,
-        health=health,
-        analysis=analysis,
-        requirement=req,
-        analyzed_at=meta.crawled_at or utc_now_iso(),
-        bookmarked=bookmarked,
-        user_note=user_note,
-        user_tags=user_tags,
+    return _ensure_architecture_diagram(
+        AnalyzedRepo(
+            repo=meta,
+            health=health,
+            analysis=analysis,
+            requirement=req,
+            analyzed_at=meta.crawled_at or utc_now_iso(),
+            bookmarked=bookmarked,
+            user_note=user_note,
+            user_tags=user_tags,
+        )
     )
 
 
@@ -512,17 +549,70 @@ async def refresh_repo(owner: str, repo: str, body: RefreshRepoRequest) -> Analy
 
     try:
         async with GitHubCrawler(token=cfg.github_token) as crawler:
-            meta = await crawler.fetch_repository_details(full_name)
+            meta, ext_metrics = await asyncio.gather(
+                crawler.fetch_repository_details(full_name),
+                fetch_external_health_metrics(full_name),
+            )
     except GitHubRateLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    health = evaluate_health(meta)
+    health = evaluate_health(meta, external=ext_metrics)
     analysis = await analyze_repository(meta, health, req, cfg)
     saved = await db.upsert_repository(meta, health, analysis=analysis, requirement=req)
     assert saved is not None
-    return saved
+    return _ensure_architecture_diagram(saved)
+
+
+@router.get("/repos/{owner}/{repo}/graph")
+async def get_repo_code_graph(owner: str, repo: str) -> dict[str, Any]:
+    full_name = f"{owner}/{repo}"
+    graph = await db.get_code_graph(full_name)
+    return {
+        "exists": graph is not None,
+        "graph": graph.model_dump() if graph is not None else None,
+    }
+
+
+@router.post("/repos/{owner}/{repo}/graph", response_model=CodeGraphSummary)
+async def build_repo_graph_endpoint(
+    owner: str,
+    repo: str,
+    body: BuildGraphRequest | None = None,
+) -> CodeGraphSummary:
+    req_body = body or BuildGraphRequest()
+    item = await get_repo(owner, repo)
+    if not req_body.force_refresh:
+        existing = await db.get_code_graph(item.repo.full_name)
+        if existing is not None:
+            return existing
+
+    cfg = await db.get_runtime_config()
+    try:
+        async with GitHubCrawler(token=cfg.github_token) as crawler:
+            graph = await build_repo_code_graph(item.repo, crawler, max_files=req_body.max_files)
+    except GitHubRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"构建代码依赖图谱失败：{exc}") from exc
+
+    await db.save_code_graph(graph)
+    return graph
+
+
+@router.get("/repos/{owner}/{repo}/graph/slice", response_model=ExtractionSliceResponse)
+async def get_repo_graph_slice(
+    owner: str,
+    repo: str,
+    path: str = Query(..., min_length=1, max_length=500),
+    max_depth: int = Query(default=2, ge=1, le=4),
+) -> ExtractionSliceResponse:
+    full_name = f"{owner}/{repo}"
+    graph = await db.get_code_graph(full_name)
+    if graph is None:
+        raise HTTPException(status_code=404, detail="尚未为该仓库构建代码依赖图谱，请先构建图谱。")
+    return compute_extraction_slice(graph, path, max_depth=max_depth)
 
 
 @router.get("/repos/{owner}/{repo}/file", response_model=FileContentResponse)
@@ -561,6 +651,7 @@ async def get_repo_file(
 async def ask_repo_question(owner: str, repo: str, body: RepoAskRequest) -> RepoAskResponse:
     item = await get_repo(owner, repo)
     cfg = await db.get_runtime_config()
+    code_graph = await db.get_code_graph(item.repo.full_name)
 
     file_snippets: dict[str, str] = {}
     if body.file_paths:
@@ -585,6 +676,7 @@ async def ask_repo_question(owner: str, repo: str, body: RepoAskRequest) -> Repo
         body.question,
         file_snippets,
         cfg,
+        code_graph=code_graph,
     )
 
 
@@ -645,29 +737,34 @@ async def compare_repos(body: CompareRequest) -> ComparisonReport:
             if cached and cached[2]:
                 meta, health, analysis, bookmarked, req, user_note, user_tags = cached
                 analyzed_list.append(
-                    AnalyzedRepo(
-                        repo=meta,
-                        health=health,
-                        analysis=analysis,
-                        requirement=req,
-                        analyzed_at=meta.crawled_at or utc_now_iso(),
-                        bookmarked=bookmarked,
-                        user_note=user_note,
-                        user_tags=user_tags,
+                    _ensure_architecture_diagram(
+                        AnalyzedRepo(
+                            repo=meta,
+                            health=health,
+                            analysis=analysis,
+                            requirement=req,
+                            analyzed_at=meta.crawled_at or utc_now_iso(),
+                            bookmarked=bookmarked,
+                            user_note=user_note,
+                            user_tags=user_tags,
+                        )
                     )
                 )
             else:
                 try:
-                    meta = await crawler.fetch_repository_details(full_name)
+                    meta, ext_metrics = await asyncio.gather(
+                        crawler.fetch_repository_details(full_name),
+                        fetch_external_health_metrics(full_name),
+                    )
                 except GitHubRateLimitError as exc:
                     raise HTTPException(status_code=429, detail=str(exc)) from exc
                 except ValueError as exc:
                     raise HTTPException(status_code=404, detail=str(exc)) from exc
-                health = evaluate_health(meta)
+                health = evaluate_health(meta, external=ext_metrics)
                 analysis = await analyze_repository(meta, health, body.requirement or "多项目横向对比分析", cfg)
                 saved = await db.upsert_repository(meta, health, analysis=analysis, requirement=body.requirement)
                 if saved:
-                    analyzed_list.append(saved)
+                    analyzed_list.append(_ensure_architecture_diagram(saved))
 
     if len(analyzed_list) < 2:
         raise HTTPException(status_code=400, detail="至少需要 2 个有效项目才能进行横向对比")

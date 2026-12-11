@@ -15,6 +15,7 @@ from app.config import settings
 from app.models import (
     AnalysisHistoryItem,
     AnalyzedRepo,
+    CodeGraphSummary,
     ComparisonReport,
     HealthReport,
     PublicRuntimeConfig,
@@ -137,6 +138,39 @@ class Database:
                         report_json TEXT NOT NULL,
                         created_at TEXT NOT NULL
                     );
+
+                    CREATE TABLE IF NOT EXISTS repo_code_graphs (
+                        full_name TEXT PRIMARY KEY,
+                        graph_json TEXT NOT NULL,
+                        parser_engine TEXT NOT NULL,
+                        file_count INTEGER DEFAULT 0,
+                        edge_count INTEGER DEFAULT 0,
+                        built_at TEXT NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS repo_code_nodes (
+                        repo_full_name TEXT NOT NULL,
+                        file_path TEXT NOT NULL,
+                        language TEXT NOT NULL,
+                        community TEXT NOT NULL,
+                        symbols_json TEXT NOT NULL,
+                        imports_json TEXT NOT NULL,
+                        lines INTEGER DEFAULT 0,
+                        PRIMARY KEY (repo_full_name, file_path)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_code_nodes_repo
+                        ON repo_code_nodes (LOWER(repo_full_name));
+
+                    CREATE TABLE IF NOT EXISTS repo_code_edges (
+                        repo_full_name TEXT NOT NULL,
+                        source_path TEXT NOT NULL,
+                        target_path TEXT NOT NULL,
+                        import_raw TEXT NOT NULL,
+                        kind TEXT DEFAULT 'import',
+                        PRIMARY KEY (repo_full_name, source_path, target_path)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_code_edges_repo
+                        ON repo_code_edges (LOWER(repo_full_name));
                     """
                 )
 
@@ -652,6 +686,18 @@ class Database:
                     "DELETE FROM repo_analyses_history WHERE LOWER(full_name) = LOWER(?)",
                     (full_name,),
                 )
+                await db.execute(
+                    "DELETE FROM repo_code_graphs WHERE LOWER(full_name) = LOWER(?)",
+                    (full_name,),
+                )
+                await db.execute(
+                    "DELETE FROM repo_code_nodes WHERE LOWER(repo_full_name) = LOWER(?)",
+                    (full_name,),
+                )
+                await db.execute(
+                    "DELETE FROM repo_code_edges WHERE LOWER(repo_full_name) = LOWER(?)",
+                    (full_name,),
+                )
                 if self._fts_enabled:
                     await db.execute(
                         "DELETE FROM repositories_fts WHERE LOWER(full_name) = LOWER(?)",
@@ -659,6 +705,81 @@ class Database:
                     )
                 await db.commit()
                 return cur.rowcount > 0
+
+    async def save_code_graph(self, graph: CodeGraphSummary) -> None:
+        async with self._get_write_lock():
+            async with self._connect() as db:
+                await db.execute(
+                    "DELETE FROM repo_code_graphs WHERE LOWER(full_name) = LOWER(?)",
+                    (graph.full_name,),
+                )
+                await db.execute(
+                    "DELETE FROM repo_code_nodes WHERE LOWER(repo_full_name) = LOWER(?)",
+                    (graph.full_name,),
+                )
+                await db.execute(
+                    "DELETE FROM repo_code_edges WHERE LOWER(repo_full_name) = LOWER(?)",
+                    (graph.full_name,),
+                )
+                await db.execute(
+                    """
+                    INSERT INTO repo_code_graphs (full_name, graph_json, parser_engine, file_count, edge_count, built_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        graph.full_name,
+                        graph.model_dump_json(),
+                        graph.parser_engine,
+                        graph.file_count,
+                        graph.edge_count,
+                        graph.built_at or utc_now_iso(),
+                    ),
+                )
+                for node in graph.nodes:
+                    await db.execute(
+                        """
+                        INSERT OR REPLACE INTO repo_code_nodes
+                            (repo_full_name, file_path, language, community, symbols_json, imports_json, lines)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            graph.full_name,
+                            node.file_path,
+                            node.language,
+                            node.community,
+                            json.dumps([s.model_dump() for s in node.symbols], ensure_ascii=False),
+                            json.dumps(node.imports, ensure_ascii=False),
+                            node.lines,
+                        ),
+                    )
+                for edge in graph.edges:
+                    await db.execute(
+                        """
+                        INSERT OR REPLACE INTO repo_code_edges
+                            (repo_full_name, source_path, target_path, import_raw, kind)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            graph.full_name,
+                            edge.source,
+                            edge.target,
+                            edge.import_raw,
+                            edge.kind,
+                        ),
+                    )
+                await db.commit()
+
+    async def get_code_graph(self, full_name: str) -> CodeGraphSummary | None:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT graph_json FROM repo_code_graphs WHERE LOWER(full_name) = LOWER(?)",
+                (full_name,),
+            ) as cur:
+                row = await cur.fetchone()
+                if not row:
+                    return None
+                return CodeGraphSummary.model_validate_json(row["graph_json"])
 
     async def save_search_session(
         self,

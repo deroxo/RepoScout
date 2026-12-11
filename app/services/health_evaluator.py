@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timezone
 
-from app.models import HealthReport, HealthSubScores, RepoMetadata
+from app.models import ExternalHealthMetrics, HealthReport, HealthSubScores, RepoMetadata
 
 PERMISSIVE_LICENSES = {
     "MIT",
@@ -38,7 +38,10 @@ def _parse_iso(ts: str) -> datetime | None:
         return None
 
 
-def evaluate_health(repo: RepoMetadata) -> HealthReport:
+def evaluate_health(
+    repo: RepoMetadata,
+    external: ExternalHealthMetrics | None = None,
+) -> HealthReport:
     now = datetime.now(timezone.utc)
     signals: list[str] = []
     warnings: list[str] = []
@@ -110,7 +113,7 @@ def evaluate_health(repo: RepoMetadata) -> HealthReport:
     elif stars_per_month >= 1:
         velocity_score = 1
 
-    community = max(0, min(25, star_score + fork_score + velocity_score))
+    community = star_score + fork_score + velocity_score
     if repo.stars >= 5000:
         signals.append(f"高人气开源项目（{repo.stars:,} Stars / {repo.forks:,} Forks）")
 
@@ -149,8 +152,6 @@ def evaluate_health(repo: RepoMetadata) -> HealthReport:
     if repo.is_fork:
         maintenance -= 4
         warnings.append("该仓库为 Fork 项目，建议同步确认上游原仓库")
-
-    maintenance = max(0, min(25, maintenance))
 
     # 4. Governance, docs & license (0-25)
     governance = 0
@@ -192,6 +193,45 @@ def evaluate_health(repo: RepoMetadata) -> HealthReport:
     if repo.homepage:
         governance += 2
 
+    # 5. Zero-quota external authority signals (OpenSSF Scorecard + OpenDigger)
+    if external is not None:
+        sc = external.scorecard
+        if sc is not None:
+            if sc.score >= 7.0:
+                maintenance += 2
+                governance += 1
+                signals.append(f"OpenSSF Scorecard 安全评分优秀（{sc.score:.1f}/10）")
+            elif sc.score >= 5.5:
+                signals.append(f"OpenSSF Scorecard 安全评分 {sc.score:.1f}/10")
+            elif sc.score < 4.5:
+                maintenance -= 2
+                warnings.append(f"OpenSSF Scorecard 安全分偏低（{sc.score:.1f}/10），需核查供应链安全与分支保护")
+
+            check_map = {c.name: c.score for c in sc.checks}
+            if check_map.get("Vulnerabilities") == 0:
+                warnings.append("OpenSSF 检测到存在未修复的已知安全漏洞（Vulnerabilities=0）")
+            if check_map.get("Dangerous-Workflow") == 0:
+                warnings.append("OpenSSF 告警：CI 工作流存在高风险脚本模式（Dangerous-Workflow=0）")
+
+        od = external.opendigger
+        if od is not None:
+            if od.openrank is not None:
+                if od.openrank >= 25.0:
+                    community += 2
+                    signals.append(f"OpenDigger OpenRank 影响力突出（{od.openrank:.1f}）")
+                elif od.openrank >= 5.0:
+                    community += 1
+                    signals.append(f"OpenDigger OpenRank 活跃度 {od.openrank:.1f}")
+            if od.bus_factor is not None:
+                if od.bus_factor >= 5:
+                    maintenance += 2
+                    signals.append(f"巴士系数健康（Bus Factor={od.bus_factor}），无单人维护依赖")
+                elif od.bus_factor <= 2:
+                    maintenance -= 2
+                    warnings.append(f"巴士系数偏低（Bus Factor={od.bus_factor}），存在单点维护风险")
+
+    community = max(0, min(25, community))
+    maintenance = max(0, min(25, maintenance))
     governance = max(0, min(25, governance))
 
     total = activity + community + maintenance + governance
@@ -217,6 +257,7 @@ def evaluate_health(repo: RepoMetadata) -> HealthReport:
         stars_per_month=stars_per_month,
         license_type=license_label,
         commercial_friendly=commercial_friendly,
-        signals=signals[:6],
-        warnings=warnings[:5],
+        signals=signals[:8],
+        warnings=warnings[:6],
+        external=external,
     )

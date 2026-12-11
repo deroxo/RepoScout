@@ -32,8 +32,23 @@ def _escape_md_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\r\n", " ").replace("\n", " ").strip()
 
 
+def _format_external_cell(r: AnalyzedRepo) -> str:
+    ext = r.health.external
+    if ext is None:
+        return "-"
+    parts: list[str] = []
+    if ext.scorecard is not None:
+        parts.append(f"Scorecard {ext.scorecard.score:.1f}/10")
+    if ext.opendigger is not None:
+        if ext.opendigger.openrank is not None:
+            parts.append(f"OpenRank {ext.opendigger.openrank:.1f}")
+        if ext.opendigger.bus_factor is not None:
+            parts.append(f"Bus Factor {ext.opendigger.bus_factor}")
+    return " · ".join(parts) if parts else "-"
+
+
 def _build_base_matrix(repos: list[AnalyzedRepo]) -> list[ComparisonRow]:
-    return [
+    rows = [
         ComparisonRow(
             dimension="需求匹配度 & 定位",
             values={
@@ -112,6 +127,15 @@ def _build_base_matrix(repos: list[AnalyzedRepo]) -> list[ComparisonRow]:
             },
         ),
     ]
+    if any(r.health.external and (r.health.external.scorecard or r.health.external.opendigger) for r in repos):
+        rows.insert(
+            6,
+            ComparisonRow(
+                dimension="权威安全与生态指标",
+                values={r.repo.full_name: _format_external_cell(r) for r in repos},
+            ),
+        )
+    return rows
 
 
 def _build_heuristic_synthesis(repos: list[AnalyzedRepo], requirement: str) -> tuple[str, dict[str, str]]:
@@ -293,9 +317,42 @@ def render_repo_markdown(item: AnalyzedRepo) -> str:
             *[f"  - {s}" for s in a.architecture.strengths],
             "- **架构取舍**:",
             *[f"  - {t}" for t in a.architecture.tradeoffs],
+        ]
+    )
+    if a.architecture.mermaid_diagram:
+        lines.extend(
+            [
+                "",
+                "### 系统架构图",
+                "```mermaid",
+                a.architecture.mermaid_diagram,
+                "```",
+            ]
+        )
+
+    lines.extend(
+        [
             "",
             "## 5. 健康度与风险评估",
             f"- 活跃度 `{h.sub_scores.activity}/25` | 社区 `{h.sub_scores.community}/25` | 维护 `{h.sub_scores.maintenance}/25` | 工程治理 `{h.sub_scores.governance}/25`",
+        ]
+    )
+    if h.external is not None:
+        if h.external.scorecard is not None:
+            sc = h.external.scorecard
+            lines.append(f"- **OpenSSF Scorecard**: `{sc.score:.1f}/10`（检测日期：{sc.date or '-'}）")
+        if h.external.opendigger is not None:
+            od = h.external.opendigger
+            od_parts = []
+            if od.openrank is not None:
+                od_parts.append(f"OpenRank `{od.openrank:.1f}`")
+            if od.bus_factor is not None:
+                od_parts.append(f"Bus Factor `{od.bus_factor}`")
+            if od_parts:
+                lines.append(f"- **OpenDigger 生态指标**: {' | '.join(od_parts)}（{od.latest_month or '最新'}）")
+
+    lines.extend(
+        [
             *[f"- [优势] {s}" for s in h.signals],
             *[f"- [风险] {w}" for w in a.adoption_risks],
         ]

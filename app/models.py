@@ -71,6 +71,38 @@ class HealthSubScores(BaseModel):
     governance: int = Field(..., ge=0, le=25)
 
 
+class ScorecardCheck(BaseModel):
+    name: str
+    score: int
+    reason: str = ""
+
+
+class ScorecardSummary(BaseModel):
+    score: float
+    date: str = ""
+    checks: list[ScorecardCheck] = Field(default_factory=list)
+    source_url: str = ""
+
+
+class OpenDiggerPoint(BaseModel):
+    month: str
+    value: float
+
+
+class OpenDiggerSummary(BaseModel):
+    openrank: float | None = None
+    bus_factor: int | None = None
+    latest_month: str = ""
+    openrank_trend: list[OpenDiggerPoint] = Field(default_factory=list)
+    bus_factor_trend: list[OpenDiggerPoint] = Field(default_factory=list)
+
+
+class ExternalHealthMetrics(BaseModel):
+    scorecard: ScorecardSummary | None = None
+    opendigger: OpenDiggerSummary | None = None
+    fetched_at: str = ""
+
+
 class HealthReport(BaseModel):
     total_score: int = Field(..., ge=0, le=100)
     grade: Literal["优秀", "良好", "一般", "需谨慎"]
@@ -81,6 +113,7 @@ class HealthReport(BaseModel):
     commercial_friendly: bool | None = None
     signals: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
+    external: ExternalHealthMetrics | None = None
 
 
 class ReusableModule(BaseModel):
@@ -97,6 +130,65 @@ class ArchitectureSummary(BaseModel):
     key_directories: list[str] = Field(default_factory=list)
     strengths: list[str] = Field(default_factory=list)
     tradeoffs: list[str] = Field(default_factory=list)
+    mermaid_diagram: str = ""
+    diagram_node_paths: dict[str, str] = Field(default_factory=dict)
+
+
+class CodeSymbol(BaseModel):
+    name: str
+    kind: Literal["class", "function", "method", "interface", "struct", "type"] = "function"
+    line: int = 1
+
+
+class CodeGraphNode(BaseModel):
+    file_path: str
+    language: str
+    community: str = "root"
+    lines: int = 0
+    symbols: list[CodeSymbol] = Field(default_factory=list)
+    imports: list[str] = Field(default_factory=list)
+    in_degree: int = 0
+    out_degree: int = 0
+
+
+class CodeGraphEdge(BaseModel):
+    source: str
+    target: str
+    import_raw: str = ""
+    kind: str = "import"
+
+
+class CodeCommunity(BaseModel):
+    name: str
+    files: list[str] = Field(default_factory=list)
+    key_symbols: list[str] = Field(default_factory=list)
+    internal_edges: int = 0
+    external_edges: int = 0
+    cohesion_score: int = Field(default=100, ge=0, le=100)
+
+
+class CodeGraphSummary(BaseModel):
+    full_name: str
+    parser_engine: str = "tree-sitter"
+    file_count: int = 0
+    symbol_count: int = 0
+    edge_count: int = 0
+    nodes: list[CodeGraphNode] = Field(default_factory=list)
+    edges: list[CodeGraphEdge] = Field(default_factory=list)
+    communities: list[CodeCommunity] = Field(default_factory=list)
+    hub_files: list[str] = Field(default_factory=list)
+    mermaid_dependency: str = ""
+    built_at: str = ""
+
+
+class ExtractionSliceResponse(BaseModel):
+    full_name: str
+    target_path: str
+    dependencies: list[str] = Field(default_factory=list)
+    dependents: list[str] = Field(default_factory=list)
+    recommended_bundle: list[str] = Field(default_factory=list)
+    community: str = ""
+    summary: str = ""
 
 
 class RepoAnalysis(BaseModel):

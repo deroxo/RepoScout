@@ -2717,6 +2717,485 @@ body.is-modal-open {
   border-bottom: none;
 }
 
+/* ---- Interactive Mermaid Diagram, AST Code Graph, External Health & MCP ---- */
+.ext-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--accent-tint);
+  border: 1px solid var(--accent-border);
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+}
+
+.diagram-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.diagram-hint {
+  margin-left: 8px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--accent);
+  background: var(--accent-tint);
+  border: 1px solid var(--accent-border);
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  vertical-align: middle;
+}
+
+.diagram-card {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  overflow: hidden;
+}
+
+.mermaid-canvas {
+  padding: 16px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  min-height: 110px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--paper);
+}
+
+.mermaid-canvas svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
+.mermaid-canvas g.node.is-clickable-node {
+  cursor: pointer;
+}
+
+.mermaid-canvas g.node.is-clickable-node rect,
+.mermaid-canvas g.node.is-clickable-node polygon,
+.mermaid-canvas g.node.is-clickable-node path {
+  transition: fill 0.14s ease, stroke 0.14s ease, stroke-width 0.14s ease;
+}
+
+.mermaid-canvas g.node.is-clickable-node:hover rect,
+.mermaid-canvas g.node.is-clickable-node:hover polygon,
+.mermaid-canvas g.node.is-clickable-node:hover path,
+.mermaid-canvas g.node.is-clickable-node:focus-visible rect {
+  fill: #dbeafe !important;
+  stroke: #1d4ed8 !important;
+  stroke-width: 2px !important;
+}
+
+.diagram-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  padding: 18px 0;
+}
+
+.diagram-fallback {
+  padding: 12px 14px;
+  width: 100%;
+}
+
+.diagram-fallback-note {
+  font-size: 12px;
+  color: var(--ink-muted);
+  margin-bottom: 8px;
+}
+
+.diagram-code-pre {
+  margin: 0;
+  padding: 12px 14px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  background: var(--surface-tinted);
+  color: var(--ink);
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.diagram-node-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line-subtle);
+  background: var(--surface-tinted);
+}
+
+/* AST Code Dependency Graph */
+.code-graph-card {
+  background: var(--surface-tinted);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.code-graph-empty {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.code-graph-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.code-graph-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.code-graph-stats strong {
+  color: var(--ink);
+  font-family: var(--font-mono);
+}
+
+.hub-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.community-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 9px;
+}
+
+.community-card {
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.community-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.community-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.community-actions {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.cohesion-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--emerald);
+  background: var(--emerald-tint);
+  border: 1px solid var(--emerald-border);
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+}
+
+.symbol-strip,
+.slice-file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.slice-result-card {
+  background: var(--paper);
+  border: 1px solid var(--accent-border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-xs);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.slice-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.slice-summary {
+  margin: 0 !important;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.slice-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.slice-col-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: 6px;
+}
+
+/* External Health Metrics (OpenSSF Scorecard + OpenDigger) */
+.ext-metrics-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ext-card {
+  background: var(--surface-tinted);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ext-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ext-card-kicker {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.ext-big-num {
+  margin-top: 2px;
+  font-family: var(--font-display);
+  font-size: 26px;
+  font-weight: 700;
+  line-height: 1.15;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.ext-big-num span {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  margin-left: 2px;
+}
+
+.ext-card-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.scorecard-checks-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 7px;
+}
+
+.sc-check-item {
+  background: var(--paper);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-xs);
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.sc-check-name {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sc-check-score {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.sc-check-score.is-good {
+  background: var(--emerald-tint);
+  color: var(--emerald);
+}
+
+.sc-check-score.is-mid {
+  background: var(--amber-tint);
+  color: var(--amber);
+}
+
+.sc-check-score.is-bad {
+  background: var(--rose-tint);
+  color: var(--rose);
+}
+
+.od-metrics-row {
+  display: flex;
+  align-items: baseline;
+  gap: 24px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+}
+
+.od-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.od-label {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.od-metric strong {
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.od-trends-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 14px;
+}
+
+.spark-wrap {
+  background: var(--paper);
+  border: 1px solid var(--line-subtle);
+  border-radius: var(--radius-xs);
+  padding: 8px 10px 6px;
+}
+
+.spark-svg {
+  width: 100%;
+  height: 44px;
+  display: block;
+}
+
+.spark-axis {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.spark-empty,
+.ext-empty-note {
+  font-size: 12.5px;
+  color: var(--ink-muted);
+  background: var(--surface-tinted);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-ctl);
+  padding: 12px 14px;
+}
+
+/* MCP Integration Card in Settings Modal */
+.mcp-config-box {
+  background: var(--surface-tinted);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mcp-config-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mcp-badge {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-tint);
+  border: 1px solid var(--accent-border);
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+}
+
+.mcp-endpoint-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.mcp-action-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 /* ---- Toast ---- */
 .toast {
   position: fixed;
