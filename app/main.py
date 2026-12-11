@@ -59,7 +59,7 @@ def create_app() -> FastAPI:
 
         svg = (
             "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
-            "<rect width='32' height='32' rx='7' fill='#0E7490'/>"
+            "<rect width='32' height='32' rx='7' fill='#2563EB'/>"
             "<path d='M9 10.5h14M9 16h9.5M9 21.5h14' stroke='#ffffff' stroke-width='2.4' stroke-linecap='round'/>"
             "</svg>"
         )

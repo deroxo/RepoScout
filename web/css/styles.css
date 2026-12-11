@@ -1,5 +1,5 @@
 :root {
-  /* Glacier Mist & Ocean Teal — Modern Crisp Workbench Token System */
+  /* Crisp Azure Blue & Porcelain Mist — Modern Workbench Token System */
   --bg-canvas: #f6f8fb;
   --paper: #ffffff;
   --surface-tinted: #f8fafd;
@@ -15,14 +15,14 @@
   --ink-muted: #64748b;
   --ink-placeholder: #94a3b8;
 
-  /* Primary Brand Accent: Glacier Teal (WCAG AA 5.36:1 with #ffffff) */
-  --accent: #0e7490;
-  --accent-bright: #0891b2;
-  --accent-hover: #0a5b73;
-  --accent-active: #084b60;
-  --accent-tint: #eef9fc;
-  --accent-border: #bae4ef;
-  --accent-ring: rgba(14, 116, 144, 0.16);
+  /* Primary Brand Accent: Crisp Azure Blue (WCAG AA 5.17:1 with #ffffff) */
+  --accent: #2563eb;
+  --accent-bright: #3b82f6;
+  --accent-hover: #1d4ed8;
+  --accent-active: #1e40af;
+  --accent-tint: #eff6ff;
+  --accent-border: #bfdbfe;
+  --accent-ring: rgba(37, 99, 235, 0.16);
 
   /* Semantic Palette */
   --emerald: #059669;
@@ -220,11 +220,15 @@ a:focus-visible {
   outline-offset: 2px;
 }
 
-.nav-link:focus-visible,
-.segment-btn:focus-visible,
-.drawer-tab:focus-visible {
+.segment-btn:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px var(--accent-border);
+}
+
+.nav-link:focus-visible,
+.drawer-tab:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--accent-border);
 }
 
 .is-hidden {
@@ -285,7 +289,7 @@ code {
   width: 26px;
   height: 26px;
   flex-shrink: 0;
-  filter: drop-shadow(0 1px 2px rgba(14, 116, 144, 0.22));
+  filter: drop-shadow(0 1px 2px rgba(37, 99, 235, 0.22));
 }
 
 .brand-name {
@@ -298,8 +302,8 @@ code {
 
 .primary-nav {
   display: flex;
-  align-items: center;
-  gap: 4px;
+  align-items: stretch;
+  gap: 8px;
   height: 100%;
   overflow-x: auto;
   overflow-y: hidden;
@@ -318,25 +322,26 @@ code {
   font-size: 13.5px;
   font-weight: 500;
   color: var(--ink-secondary);
-  padding: 7px 13px;
-  border-radius: var(--radius-ctl);
+  padding: 0 12px;
+  height: 100%;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   white-space: nowrap;
-  transition: color 0.16s ease, background-color 0.16s ease;
+  transition: color 0.16s ease, border-color 0.16s ease;
 }
 
 .nav-link:hover {
   color: var(--ink);
-  background: var(--wash);
 }
 
 .nav-link.is-active {
   color: var(--accent);
   font-weight: 600;
-  background: var(--accent-tint);
+  border-bottom-color: var(--accent);
 }
 
 .nav-badge {
@@ -352,7 +357,7 @@ code {
 }
 
 .nav-link.is-active .nav-badge {
-  background: rgba(14, 116, 144, 0.13);
+  background: var(--accent-tint);
   color: var(--accent);
 }
 
@@ -747,14 +752,14 @@ input[type="number"]:focus {
 }
 
 .btn-primary {
-  background: linear-gradient(180deg, #0f82a0 0%, var(--accent) 100%);
+  background: linear-gradient(180deg, #3272f2 0%, var(--accent) 100%);
   color: #ffffff;
-  box-shadow: 0 1px 2px rgba(14, 116, 144, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  box-shadow: 0 1px 2px rgba(37, 99, 235, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: linear-gradient(180deg, #0d728c 0%, var(--accent-hover) 100%);
-  box-shadow: 0 3px 10px rgba(14, 116, 144, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  background: linear-gradient(180deg, #2563eb 0%, var(--accent-hover) 100%);
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.15);
   transform: translateY(-0.5px);
 }
 
@@ -2775,17 +2780,18 @@ body.is-modal-open {
     order: 3;
     flex-basis: 100%;
     height: auto;
-    padding: 6px 0 8px;
+    padding: 0;
     border-top: 1px solid var(--line-subtle);
     justify-content: space-between;
-    gap: 4px;
+    gap: 0;
     overflow-x: visible;
   }
 
   .nav-link {
     flex: 1;
+    height: auto;
     justify-content: center;
-    padding: 8px 6px;
+    padding: 10px 6px;
     font-size: 13px;
   }
 
