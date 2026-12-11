@@ -19,8 +19,21 @@ class LLMClientError(RuntimeError):
         self.is_timeout = is_timeout
 
 
+def is_local_ollama_base(base_url: str) -> bool:
+    """Detect local Ollama OpenAI-compatible endpoints that do not require an API key."""
+    cleaned = base_url.strip()
+    if not cleaned:
+        return False
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme in {"http", "https"} and host in {"localhost", "127.0.0.1", "host.docker.internal"} and parsed.port == 11434
+
+
 def is_llm_configured(config: RuntimeConfig) -> bool:
-    return bool(config.llm_api_key.strip() and config.llm_api_base.strip())
+    base = config.llm_api_base.strip()
+    if not base:
+        return False
+    return bool(config.llm_api_key.strip()) or is_local_ollama_base(base)
 
 
 def validate_llm_base_url(base_url: str) -> str:
@@ -100,10 +113,12 @@ async def chat_completion(
     """Call an OpenAI-compatible /chat/completions endpoint with bounded retry on transient errors."""
     base_url = validate_llm_base_url(config.llm_api_base)
     endpoint = f"{base_url}/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {config.llm_api_key.strip()}",
-        "Content-Type": "application/json",
-    }
+    headers = {"Content-Type": "application/json"}
+    api_key = config.llm_api_key.strip()
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    elif is_local_ollama_base(base_url):
+        headers["Authorization"] = "Bearer ollama"
     payload: dict[str, Any] = {
         "model": config.llm_model.strip() or "gpt-4o-mini",
         "temperature": temperature,

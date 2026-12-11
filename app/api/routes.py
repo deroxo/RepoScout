@@ -134,6 +134,9 @@ async def get_health(refresh_quota: bool = False) -> dict:
         except Exception:
             rate_limit = {"core_remaining": None, "core_limit": None}
 
+    from pathlib import Path
+
+    project_root = str(Path(__file__).resolve().parent.parent.parent)
     return {
         "status": "ok",
         "config": public_cfg.model_dump(),
@@ -142,6 +145,7 @@ async def get_health(refresh_quota: bool = False) -> dict:
         "mcp": {
             "endpoint": "/mcp",
             "stdio": "python3 -m app.mcp_server",
+            "project_root": project_root,
         },
     }
 

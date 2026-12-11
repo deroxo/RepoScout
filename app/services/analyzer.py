@@ -588,11 +588,24 @@ def analyze_repo_heuristic(
 
     reusable_modules: list[ReusableModule] = []
     seen_names: set[str] = set()
+    skip_module_ancestors = {
+        "tests", "test", "__tests__", "examples", "example", "samples", "demo",
+        "docs", "doc", "fixtures", "benchmarks", "vendor", "node_modules",
+    }
     for path in repo.tree_paths:
         if not path.endswith("/"):
             continue
         clean = path.rstrip("/")
-        segment = clean.split("/")[-1].lower()
+        parts = [seg.lower() for seg in clean.split("/") if seg]
+        if not parts:
+            continue
+        # Ignore hidden/dot directories (.github/workflows/, .vscode/, etc.)
+        if any(seg.startswith(".") for seg in parts):
+            continue
+        # Ignore subdirectories nested inside docs/examples/tests/fixtures
+        if len(parts) > 1 and (set(parts[:-1]) & skip_module_ancestors):
+            continue
+        segment = parts[-1]
         seg_tokens = {tok for tok in re.split(r"[-_.\s]+", segment) if tok}
         for hint_key, (mod_name, scenario, how_to) in DIR_MODULE_HINTS.items():
             if (segment == hint_key or hint_key in seg_tokens) and mod_name not in seen_names:
@@ -661,7 +674,7 @@ async def test_llm_connection(config: RuntimeConfig) -> tuple[bool | None, str]:
             config,
             [{"role": "user", "content": "Reply with OK"}],
             temperature=0,
-            max_tokens=12,
+            max_tokens=32,
             timeout=18.0,
             retries=0,
         )

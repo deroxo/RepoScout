@@ -27,6 +27,7 @@ const state = {
   isStreaming: false,
   abortController: null,
   config: null,
+  mcpInfo: null,
   libraryReqSeq: 0,
   lastFocusedEl: null,
 };
@@ -161,6 +162,7 @@ async function loadSystemStatus(refreshQuota = false) {
     if (!resp.ok) return;
     const data = await resp.json();
     state.config = data.config;
+    state.mcpInfo = data.mcp || null;
 
     if (data.stats && typeof data.stats.library_count === "number") {
       $("library-count").textContent = String(data.stats.library_count);
@@ -210,7 +212,9 @@ async function openSettingsModal() {
       : "未配置 Token，当前匿名访问每小时限 60 次核心请求";
     $("hint-llm-key").textContent = cfg.has_llm_api_key
       ? `已保存：${cfg.llm_api_key_preview}（留空保持不变，输入 clear 清空）`
-      : "未配置 API Key，当前使用内置规则分析模式";
+      : cfg.analysis_mode === "llm"
+        ? "当前为本地 Ollama 免密钥模式，可直接运行 AI 深度分析"
+        : "未配置 API Key，当前使用内置规则分析模式";
   } catch {
     showToast("读取设置失败");
   }
@@ -825,23 +829,42 @@ function bindRowEvents(container, items) {
 
   container.querySelectorAll(".js-bookmark-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
       const fullName = btn.dataset.repo;
       const nextVal = btn.dataset.bookmarked !== "1";
-      await toggleBookmark(fullName, nextVal);
+      btn.disabled = true;
+      try {
+        await toggleBookmark(fullName, nextVal);
+      } finally {
+        btn.disabled = false;
+      }
     });
   });
 
   container.querySelectorAll(".js-delete-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      if (btn.disabled) return;
       const fullName = btn.dataset.repo;
-      const resp = await fetch(`/api/repos/${encodeRepoPath(fullName)}`, { method: "DELETE" });
-      if (resp.ok) {
-        state.selectedCompare.delete(fullName);
-        state.discoverResults = state.discoverResults.filter((it) => it.repo.full_name !== fullName);
-        updateCompareTray();
-        loadLibrary();
-        refreshLibraryCount();
-        showToast(`已移除 ${fullName}`);
+      btn.disabled = true;
+      try {
+        const resp = await fetch(`/api/repos/${encodeRepoPath(fullName)}`, { method: "DELETE" });
+        if (resp.ok) {
+          state.selectedCompare.delete(fullName);
+          state.discoverResults = state.discoverResults.filter((it) => it.repo.full_name !== fullName);
+          if (state.activeDrawerRepo && state.activeDrawerRepo.repo.full_name === fullName) {
+            closeDrawer();
+          }
+          updateCompareTray();
+          loadLibrary();
+          refreshLibraryCount();
+          showToast(`已移除 ${fullName}`);
+        } else {
+          showToast("移除项目失败");
+        }
+      } catch {
+        showToast("移除项目失败");
+      } finally {
+        btn.disabled = false;
       }
     });
   });
@@ -952,8 +975,10 @@ async function openDrawer(item) {
   document.querySelectorAll(".drawer-tab").forEach((t) => {
     t.classList.toggle("is-active", t.dataset.drawerTab === "overview");
   });
-  renderDrawerBody();
+  renderDrawerBody({ resetScroll: true });
   $("drawer-backdrop").classList.remove("is-hidden");
+  const drawerBody = $("drawer-body");
+  if (drawerBody) drawerBody.scrollTop = 0;
   syncBodyScrollLock();
   $("drawer-close").focus();
 
@@ -1099,9 +1124,7 @@ function switchDrawerTab(tabName) {
   document.querySelectorAll(".drawer-tab").forEach((t) => {
     t.classList.toggle("is-active", t.dataset.drawerTab === tabName);
   });
-  const body = $("drawer-body");
-  if (body) body.scrollTop = 0;
-  renderDrawerBody();
+  renderDrawerBody({ resetScroll: true });
 }
 
 async function refreshActiveRepo() {
@@ -1121,6 +1144,7 @@ async function refreshActiveRepo() {
     if (!resp.ok) throw new Error(data.detail || "刷新数据失败");
     syncItemAcrossState(data);
     if (state.activeDrawerRepo && state.activeDrawerRepo.repo.full_name === targetFullName) {
+      state.activeGraphSlice = null;
       $("drawer-subtitle").textContent = data.analysis.one_liner;
       renderDrawerBody();
     }
@@ -1194,13 +1218,14 @@ function renderNumberedSource(content) {
     .join("")}</div>`;
 }
 
-function renderDrawerBody() {
+function renderDrawerBody(options = {}) {
   const item = state.activeDrawerRepo;
   if (!item) return;
   const r = item.repo;
   const h = item.health;
   const a = item.analysis;
   const body = $("drawer-body");
+  const prevScroll = options.resetScroll ? 0 : body.scrollTop;
 
   if (state.activeDrawerTab === "overview") {
     const modulesHtml = (a.reusable_modules || [])
@@ -1274,7 +1299,8 @@ function renderDrawerBody() {
     const activeDiagramMode = state.diagramMode === "dependency" && hasDepDiagram ? "dependency" : "architecture";
     const activeDiagramCode =
       activeDiagramMode === "dependency" ? cg.mermaid_dependency : arch.mermaid_diagram || "";
-    const activeNodePaths = activeDiagramMode === "dependency" ? {} : arch.diagram_node_paths || {};
+    const activeNodePaths =
+      activeDiagramMode === "dependency" ? cg.mermaid_node_paths || {} : arch.diagram_node_paths || {};
 
     const nodePathChips = Object.entries(arch.diagram_node_paths || {})
       .slice(0, 8)
@@ -1473,7 +1499,7 @@ function renderDrawerBody() {
         activeDiagramCode
           ? `<div class="detail-block">
               <div class="diagram-toolbar">
-                <h3 style="margin:0;">交互式架构图${activeDiagramMode === "architecture" && Object.keys(activeNodePaths).length ? `<span class="diagram-hint">点击节点直达源码</span>` : ""}</h3>
+                <h3 style="margin:0;">${activeDiagramMode === "dependency" ? "AST 模块依赖图" : "交互式架构图"}${Object.keys(activeNodePaths).length ? `<span class="diagram-hint">点击节点直达源码</span>` : ""}</h3>
                 <div class="pane-actions">
                   ${
                     hasDepDiagram
@@ -1968,6 +1994,7 @@ function renderDrawerBody() {
       renderDrawerBody();
     });
   }
+  body.scrollTop = prevScroll;
 }
 
 // ---- Compare Selection & Matrix ----
@@ -2445,6 +2472,7 @@ function init() {
             reposcout: {
               command: "python3",
               args: ["-m", "app.mcp_server"],
+              cwd: (state.mcpInfo && state.mcpInfo.project_root) || "/path/to/RepoScout",
             },
           },
         },
@@ -2457,9 +2485,14 @@ function init() {
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      closeActiveCustomSelect();
-      closeDrawer();
-      closeSettingsModal();
+      if (closeActiveCustomSelect(true)) return;
+      if (!$("settings-backdrop").classList.contains("is-hidden")) {
+        closeSettingsModal();
+        return;
+      }
+      if (!$("drawer-backdrop").classList.contains("is-hidden")) {
+        closeDrawer();
+      }
     }
   });
 

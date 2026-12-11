@@ -3,13 +3,14 @@ import { escapeHtml } from "./markdown.js";
 let activeCustomSelect = null;
 
 export function closeActiveCustomSelect(restoreFocus = false) {
-  if (!activeCustomSelect) return;
+  if (!activeCustomSelect) return false;
   const { wrap, trigger, menu } = activeCustomSelect;
   wrap.classList.remove("is-open");
   trigger.setAttribute("aria-expanded", "false");
   menu.remove();
   if (restoreFocus) trigger.focus();
   activeCustomSelect = null;
+  return true;
 }
 
 export function enhanceCustomSelects() {

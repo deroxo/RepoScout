@@ -4,6 +4,25 @@ const MERMAID_CDN_URL = "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.es
 
 let mermaidPromise = null;
 let renderCounter = 0;
+const svgCache = new Map();
+const MAX_SVG_CACHE = 24;
+
+function getCachedSvg(code) {
+  if (!svgCache.has(code)) return null;
+  const val = svgCache.get(code);
+  svgCache.delete(code);
+  svgCache.set(code, val);
+  return val;
+}
+
+function setCachedSvg(code, svg) {
+  if (svgCache.has(code)) svgCache.delete(code);
+  svgCache.set(code, svg);
+  if (svgCache.size > MAX_SVG_CACHE) {
+    const oldest = svgCache.keys().next().value;
+    if (oldest !== undefined) svgCache.delete(oldest);
+  }
+}
 
 async function loadMermaid() {
   if (!mermaidPromise) {
@@ -49,14 +68,58 @@ async function loadMermaid() {
   return mermaidPromise;
 }
 
+function bindNodePathHandlers(container, nodePaths, onNodeClick) {
+  const entries = Object.entries(nodePaths || {});
+  if (!entries.length || typeof onNodeClick !== "function") return;
+  const nodeGroups = container.querySelectorAll("g.node");
+  nodeGroups.forEach((group) => {
+    const gid = group.getAttribute("id") || "";
+    const matched = entries.find(([nid]) => {
+      return (
+        gid === nid ||
+        gid.startsWith(`flowchart-${nid}-`) ||
+        gid.endsWith(`-${nid}`) ||
+        gid.includes(`-${nid}-`)
+      );
+    });
+    if (!matched) return;
+    const [, targetPath] = matched;
+    group.classList.add("is-clickable-node");
+    group.setAttribute("role", "button");
+    group.setAttribute("tabindex", "0");
+    group.setAttribute("aria-label", `查看源码路径 ${targetPath}`);
+
+    const titleEl = document.createElementNS("http://www.w3.org/2000/svg", "title");
+    titleEl.textContent = `点击定位源码：${targetPath}`;
+    group.appendChild(titleEl);
+
+    const trigger = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      onNodeClick(targetPath);
+    };
+    group.addEventListener("click", trigger);
+    group.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter" || ev.key === " ") trigger(ev);
+    });
+  });
+}
+
 /**
- * Render Mermaid flowchart SVG into container and bind clickable repository paths to nodes.
+ * Render Mermaid flowchart SVG into container (with instant SVG cache) and bind clickable repository paths.
  */
 export async function renderInteractiveMermaid(container, diagramCode, nodePaths = {}, onNodeClick = null) {
   if (!container) return;
   const code = String(diagramCode || "").trim();
   if (!code) {
     container.innerHTML = `<div class="diagram-fallback">暂无架构图数据。</div>`;
+    return;
+  }
+
+  const cachedSvg = getCachedSvg(code);
+  if (cachedSvg) {
+    container.innerHTML = cachedSvg;
+    bindNodePathHandlers(container, nodePaths, onNodeClick);
     return;
   }
 
@@ -67,7 +130,6 @@ export async function renderInteractiveMermaid(container, diagramCode, nodePaths
     renderCounter += 1;
     const renderId = `rs_mermaid_${renderCounter}`;
     const { svg } = await mermaid.render(renderId, code);
-    // Abort stale render if container was detached while awaiting
     if (!container.isConnected) return;
 
     container.innerHTML = svg;
@@ -77,43 +139,8 @@ export async function renderInteractiveMermaid(container, diagramCode, nodePaths
       svgEl.style.maxWidth = "100%";
       svgEl.style.height = "auto";
     }
-
-    const entries = Object.entries(nodePaths || {});
-    if (entries.length && typeof onNodeClick === "function") {
-      const nodeGroups = container.querySelectorAll("g.node");
-      nodeGroups.forEach((group) => {
-        const gid = group.getAttribute("id") || "";
-        const matched = entries.find(([nid]) => {
-          // Mermaid v11 generates ids like "flowchart-N_API-12" or exact "N_API"
-          return (
-            gid === nid ||
-            gid.startsWith(`flowchart-${nid}-`) ||
-            gid.endsWith(`-${nid}`) ||
-            gid.includes(`-${nid}-`)
-          );
-        });
-        if (!matched) return;
-        const [, targetPath] = matched;
-        group.classList.add("is-clickable-node");
-        group.setAttribute("role", "button");
-        group.setAttribute("tabindex", "0");
-        group.setAttribute("aria-label", `查看源码路径 ${targetPath}`);
-
-        const titleEl = document.createElementNS("http://www.w3.org/2000/svg", "title");
-        titleEl.textContent = `点击定位源码：${targetPath}`;
-        group.appendChild(titleEl);
-
-        const trigger = (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          onNodeClick(targetPath);
-        };
-        group.addEventListener("click", trigger);
-        group.addEventListener("keydown", (ev) => {
-          if (ev.key === "Enter" || ev.key === " ") trigger(ev);
-        });
-      });
-    }
+    setCachedSvg(code, container.innerHTML);
+    bindNodePathHandlers(container, nodePaths, onNodeClick);
   } catch {
     if (!container.isConnected) return;
     container.innerHTML = `

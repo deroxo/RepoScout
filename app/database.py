@@ -292,16 +292,19 @@ class Database:
         )
 
     async def get_public_runtime_config(self) -> PublicRuntimeConfig:
+        from app.services.llm_client import is_llm_configured
+
         cfg = await self.get_runtime_config()
-        has_llm = bool(cfg.llm_api_key.strip() and cfg.llm_api_base.strip())
+        has_key = bool(cfg.llm_api_key.strip())
+        llm_active = is_llm_configured(cfg)
         return PublicRuntimeConfig(
             has_github_token=bool(cfg.github_token.strip()),
             github_token_preview=_mask_secret(cfg.github_token.strip()),
             llm_api_base=cfg.llm_api_base.strip(),
-            has_llm_api_key=has_llm,
+            has_llm_api_key=has_key,
             llm_api_key_preview=_mask_secret(cfg.llm_api_key.strip()),
             llm_model=cfg.llm_model.strip(),
-            analysis_mode="llm" if has_llm else "heuristic",
+            analysis_mode="llm" if llm_active else "heuristic",
         )
 
     async def update_runtime_config(
@@ -585,16 +588,19 @@ class Database:
             db.row_factory = aiosqlite.Row
             async with db.execute(sql, params) as cur:
                 async for row in cur:
-                    repo = RepoMetadata.model_validate_json(row["metadata_json"])
-                    if lang_lower and repo.language.lower() != lang_lower:
-                        continue
-                    user_tags = json.loads(row["user_tags_json"] or "[]")
-                    if tag_lower and not any(t.lower() == tag_lower for t in user_tags):
-                        continue
+                    try:
+                        repo = RepoMetadata.model_validate_json(row["metadata_json"])
+                        if lang_lower and repo.language.lower() != lang_lower:
+                            continue
+                        user_tags = json.loads(row["user_tags_json"] or "[]")
+                        if tag_lower and not any(t.lower() == tag_lower for t in user_tags):
+                            continue
 
-                    health = HealthReport.model_validate_json(row["health_json"])
-                    analysis = RepoAnalysis.model_validate_json(row["latest_analysis_json"])
-                    user_note = row["user_note"] or ""
+                        health = HealthReport.model_validate_json(row["health_json"])
+                        analysis = RepoAnalysis.model_validate_json(row["latest_analysis_json"])
+                        user_note = row["user_note"] or ""
+                    except Exception:
+                        continue
 
                     if q_lower and matched_names is None:
                         haystack = self._compose_fts_blob(

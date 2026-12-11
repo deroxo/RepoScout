@@ -164,6 +164,28 @@ async def _load_analyzed_repo(full_name: str) -> AnalyzedRepo | None:
     )
 
 
+def _safe_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, parsed))
+
+
+def _is_allowed_mcp_origin(origin: str, request_host: str) -> bool:
+    """Reject cross-site browser origins to guard local MCP Streamable HTTP against DNS rebinding."""
+    if not origin:
+        return True
+    from urllib.parse import urlparse
+
+    parsed = urlparse(origin)
+    host = (parsed.hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    req_host = (request_host or "").split(":", 1)[0].lower()
+    return bool(req_host and host == req_host)
+
+
 async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "search_library":
         items = await db.list_repositories(
@@ -172,7 +194,7 @@ async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             tag=str(args.get("tag") or ""),
             bookmarked_only=bool(args.get("bookmarked_only", False)),
             sort_by=str(args.get("sort_by") or "updated"),
-            limit=max(1, min(30, int(args.get("limit") or 10))),
+            limit=_safe_int(args.get("limit"), 10, 1, 30),
         )
         summary = [
             {
@@ -241,6 +263,7 @@ async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "communities": [c.model_dump() for c in graph.communities[:8]],
                 "edges": [e.model_dump() for e in graph.edges[:40]],
                 "mermaid_dependency": graph.mermaid_dependency,
+                "mermaid_node_paths": graph.mermaid_node_paths,
                 "built_at": graph.built_at,
             }
             slice_path = str(args.get("slice_path") or "").strip()
@@ -253,7 +276,7 @@ async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         path = str(args.get("path") or "").strip()
         if not full_name or not path:
             return _tool_text("必须提供合法的 repo（owner/repo）与 path 参数。", is_error=True)
-        max_chars = max(500, min(24000, int(args.get("max_chars") or 12000)))
+        max_chars = _safe_int(args.get("max_chars"), 12000, 500, 24000)
         cached = await db.get_cached_repo(full_name)
         branch = cached[0].default_branch if cached else "main"
         cfg = await db.get_runtime_config()
@@ -271,7 +294,7 @@ async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         full_name = parse_repo_identifier(str(args.get("repo") or ""))
         if not full_name:
             return _tool_text("无效仓库名，请传入 owner/repo 或 GitHub URL。", is_error=True)
-        requirement = str(args.get("requirement") or "全面评估该开源项目的核心功能、可复用业务模块与架构设计")
+        requirement = str(args.get("requirement") or "").strip() or "全面评估该开源项目的核心功能、可复用业务模块与架构设计"
         force_refresh = bool(args.get("force_refresh", False))
         cfg = await db.get_runtime_config()
 
@@ -406,52 +429,55 @@ async def handle_mcp_message(message: dict[str, Any]) -> dict[str, Any] | None:
     if req_id is None and method.startswith("notifications/"):
         return None
 
-    if method == "initialize":
-        requested = str(params.get("protocolVersion") or SUPPORTED_PROTOCOL_VERSIONS[0])
-        negotiated = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
-        return _jsonrpc_result(
-            req_id,
-            {
-                "protocolVersion": negotiated,
-                "capabilities": {
-                    "tools": {"listChanged": False},
-                    "resources": {"subscribe": False, "listChanged": False},
+    try:
+        if method == "initialize":
+            requested = str(params.get("protocolVersion") or SUPPORTED_PROTOCOL_VERSIONS[0])
+            negotiated = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
+            return _jsonrpc_result(
+                req_id,
+                {
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": {"listChanged": False},
+                        "resources": {"subscribe": False, "listChanged": False},
+                    },
+                    "serverInfo": {
+                        "name": MCP_SERVER_NAME,
+                        "version": MCP_SERVER_VERSION,
+                    },
                 },
-                "serverInfo": {
-                    "name": MCP_SERVER_NAME,
-                    "version": MCP_SERVER_VERSION,
-                },
-            },
-        )
+            )
 
-    if method == "ping":
-        return _jsonrpc_result(req_id, {})
+        if method == "ping":
+            return _jsonrpc_result(req_id, {})
 
-    if method == "tools/list":
-        return _jsonrpc_result(req_id, {"tools": MCP_TOOLS})
+        if method == "tools/list":
+            return _jsonrpc_result(req_id, {"tools": MCP_TOOLS})
 
-    if method == "tools/call":
-        tool_name = str(params.get("name") or "")
-        arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        if not tool_name:
-            return _jsonrpc_error(req_id, -32602, "Missing tool name")
-        result = await _call_tool(tool_name, arguments)
-        return _jsonrpc_result(req_id, result)
+        if method == "tools/call":
+            tool_name = str(params.get("name") or "")
+            arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+            if not tool_name:
+                return _jsonrpc_error(req_id, -32602, "Missing tool name")
+            result = await _call_tool(tool_name, arguments)
+            return _jsonrpc_result(req_id, result)
 
-    if method == "resources/list":
-        resources = await _list_resources()
-        return _jsonrpc_result(req_id, {"resources": resources})
+        if method == "resources/list":
+            resources = await _list_resources()
+            return _jsonrpc_result(req_id, {"resources": resources})
 
-    if method == "resources/read":
-        uri = str(params.get("uri") or "")
-        if not uri:
-            return _jsonrpc_error(req_id, -32602, "Missing resource uri")
-        read_res = await _read_resource(uri)
-        if read_res is None:
-            return _jsonrpc_error(req_id, -32002, f"Resource not found: {uri}")
-        return _jsonrpc_result(req_id, read_res)
+        if method == "resources/read":
+            uri = str(params.get("uri") or "")
+            if not uri:
+                return _jsonrpc_error(req_id, -32602, "Missing resource uri")
+            read_res = await _read_resource(uri)
+            if read_res is None:
+                return _jsonrpc_error(req_id, -32002, f"Resource not found: {uri}")
+            return _jsonrpc_result(req_id, read_res)
 
-    return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+        return _jsonrpc_error(req_id, -32601, f"Method not found: {method}")
+    except Exception as exc:
+        return _jsonrpc_error(req_id, -32603, f"Internal MCP error: {exc}")
 
 
 mcp_router = APIRouter(tags=["mcp"])
@@ -474,7 +500,11 @@ async def mcp_info(request: Request) -> dict[str, Any]:
 
 @mcp_router.post("/mcp")
 async def mcp_jsonrpc_endpoint(request: Request) -> Response:
-    """MCP Streamable HTTP JSON-RPC 2.0 endpoint."""
+    """MCP Streamable HTTP JSON-RPC 2.0 endpoint with Origin validation."""
+    origin = request.headers.get("origin", "")
+    if origin and not _is_allowed_mcp_origin(origin, request.headers.get("host", "")):
+        return JSONResponse(_jsonrpc_error(None, -32000, "Forbidden cross-site Origin"), status_code=403)
+
     try:
         payload = await request.json()
     except Exception:

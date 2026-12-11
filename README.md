@@ -28,7 +28,7 @@ RepoScout 内置标准 MCP JSON-RPC 2.0 服务端，支持两种接入方式（�
 
 ## 云端一键在线运行（无需本地下载）
 
-[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/deroxo/test)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/deroxo/RepoScout)
 
 1. 点击上方按钮（或在仓库页面点击 **Code → Codespaces → Create codespace on main**）；
 2. 等待环境初始化完成（约 30–60 秒），系统会自动安装依赖、启动 `RepoScout`（端口 `8000`）并自动弹出浏览器预览页面；

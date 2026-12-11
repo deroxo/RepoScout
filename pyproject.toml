@@ -1,6 +1,6 @@
 [project]
 name = "reposcout"
-version = "0.1.0"
+version = "0.3.0"
 description = "GitHub open-source project crawler, requirement matcher, architecture analyzer, and comparison workbench"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,6 +12,8 @@ dependencies = [
     "pydantic>=2.8.0",
     "pydantic-settings>=2.4.0",
     "python-dotenv>=1.0.1",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-language-pack>=0.7.0",
 ]
 
 [project.optional-dependencies]

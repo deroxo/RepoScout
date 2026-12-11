@@ -217,10 +217,10 @@ def _extract_with_tree_sitter(language: str, content: str) -> tuple[list[CodeSym
                 if m:
                     base_mod = m.group(1).strip()
                     _add_imp(base_mod)
-                    imported = m.group(2).replace("(", "").replace(")", "")
-                    for seg in imported.split(",")[:8]:
+                    imported = re.sub(r"#[^\n]*", "", m.group(2)).replace("(", "").replace(")", "")
+                    for seg in imported.split(",")[:10]:
                         sym_name = seg.strip().split(" as ")[0].strip()
-                        if sym_name and sym_name != "*":
+                        if sym_name and sym_name != "*" and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", sym_name):
                             if base_mod.endswith("."):
                                 _add_imp(f"{base_mod}{sym_name}")
                             else:
@@ -434,11 +434,30 @@ def parse_source_file(file_path: str, content: str) -> tuple[str, list[CodeSymbo
     return language, syms, imps, "heuristic"
 
 
+_GO_STDLIB_PREFIXES = {
+    "archive", "bufio", "bytes", "compress", "container", "context", "crypto",
+    "database", "debug", "embed", "encoding", "errors", "expvar", "flag", "fmt",
+    "go", "hash", "html", "image", "index", "io", "iter", "log", "maps", "math",
+    "mime", "net", "os", "path", "plugin", "reflect", "regexp", "runtime", "slices",
+    "sort", "strconv", "strings", "sync", "syscall", "testing", "text", "time",
+    "unicode", "unsafe",
+}
+
+
+def _normalize_repo_rel_path(path: str) -> str | None:
+    norm = posixpath.normpath(path)
+    if norm == "." or norm == ".." or norm.startswith("../"):
+        return None
+    if norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
 def _build_path_lookup(candidate_files: list[str]) -> dict[str, str]:
     """Build multiple normalized keys pointing to real repository file paths."""
     lookup: dict[str, str] = {}
     for fp in candidate_files:
-        norm = fp.lstrip("./")
+        norm = fp[2:] if fp.startswith("./") else fp.lstrip("/")
         lookup[norm] = fp
         stem = norm.rsplit(".", 1)[0]
         lookup.setdefault(stem, fp)
@@ -477,11 +496,15 @@ def _resolve_import_target(
         if imp.startswith("."):
             dots = len(imp) - len(imp.lstrip("."))
             rest = imp.lstrip(".").replace(".", "/")
-            base = src_dir
-            for _ in range(max(0, dots - 1)):
-                base = posixpath.dirname(base)
-            joined = posixpath.normpath(posixpath.join(base, rest)) if rest else base
-            joined = joined.lstrip("./")
+            base_parts = [p for p in src_dir.split("/") if p]
+            up_levels = max(0, dots - 1)
+            if up_levels > len(base_parts):
+                return None
+            base = "/".join(base_parts[: len(base_parts) - up_levels])
+            raw_joined = posixpath.join(base, rest) if rest else base
+            joined = _normalize_repo_rel_path(raw_joined) if raw_joined else None
+            if not joined:
+                return None
             for cand in (joined, f"{joined}.py", f"{joined}/__init__.py"):
                 if cand in lookup:
                     return lookup[cand]
@@ -497,7 +520,9 @@ def _resolve_import_target(
 
     if language in {"typescript", "tsx", "javascript"}:
         if imp.startswith("."):
-            joined = posixpath.normpath(posixpath.join(src_dir, imp)).lstrip("./")
+            joined = _normalize_repo_rel_path(posixpath.join(src_dir, imp))
+            if not joined:
+                return None
             # Strip explicit .js/.ts extension for ESM TypeScript imports
             joined_no_ext = re.sub(r"\.(?:[cm]?js|tsx?)$", "", joined)
             for cand in (joined, joined_no_ext):
@@ -526,21 +551,30 @@ def _resolve_import_target(
         return None
 
     if language == "go":
-        # Match internal package path suffix against repo directories
+        # Skip Go standard library imports (e.g. "fmt", "net/http", "encoding/json")
+        if "/" not in imp:
+            return None
+        first_seg = imp.split("/", 1)[0]
+        if first_seg in _GO_STDLIB_PREFIXES and "." not in first_seg:
+            return None
+        # Match internal package path suffix on exact directory segment boundaries
         segs = [s for s in imp.split("/") if s]
         for tail_len in (3, 2, 1):
             if len(segs) < tail_len:
                 continue
             suffix = "/".join(segs[-tail_len:])
             for fp in all_files:
-                if fp.endswith(".go") and posixpath.dirname(fp).endswith(suffix) and fp != source_path:
+                if not fp.endswith(".go") or fp == source_path:
+                    continue
+                fdir = posixpath.dirname(fp)
+                if fdir == suffix or fdir.endswith("/" + suffix):
                     return fp
         return None
 
     if language == "java":
         cls_path = imp.replace(".", "/") + ".java"
         for fp in all_files:
-            if fp.endswith(cls_path):
+            if fp == cls_path or fp.endswith("/" + cls_path):
                 return fp
         return None
 
@@ -558,11 +592,15 @@ def _community_for_path(file_path: str) -> str:
     return parts[0]
 
 
-def _build_dependency_mermaid(nodes: list[CodeGraphNode], edges: list[CodeGraphEdge]) -> str:
+def _build_dependency_mermaid(
+    nodes: list[CodeGraphNode],
+    edges: list[CodeGraphEdge],
+) -> tuple[str, dict[str, str]]:
     if not nodes:
-        return ""
+        return "", {}
     lines = ["flowchart LR"]
     node_ids: dict[str, str] = {}
+    mermaid_node_paths: dict[str, str] = {}
 
     # Focus on files involved in edges first, then top symbol-rich files
     connected = set()
@@ -584,6 +622,7 @@ def _build_dependency_mermaid(nodes: list[CodeGraphNode], edges: list[CodeGraphE
     for idx, n in enumerate(ordered, 1):
         nid = f"CG_{idx}"
         node_ids[n.file_path] = nid
+        mermaid_node_paths[nid] = n.file_path
         by_comm[n.community].append(n)
 
     for c_idx, (comm, comm_nodes) in enumerate(by_comm.items(), 1):
@@ -604,7 +643,9 @@ def _build_dependency_mermaid(nodes: list[CodeGraphNode], edges: list[CodeGraphE
             if added_edges >= 20:
                 break
 
-    return "\n".join(lines) if len(lines) > 2 else ""
+    if len(lines) <= 2:
+        return "", {}
+    return "\n".join(lines), mermaid_node_paths
 
 
 def build_code_graph_from_files(
@@ -723,7 +764,7 @@ def build_code_graph_from_files(
         parser_engine = "heuristic"
 
     symbol_count = sum(len(n.symbols) for n in nodes)
-    mermaid_dep = _build_dependency_mermaid(nodes, edges)
+    mermaid_dep, mermaid_node_paths = _build_dependency_mermaid(nodes, edges)
 
     return CodeGraphSummary(
         full_name=full_name,
@@ -736,6 +777,7 @@ def build_code_graph_from_files(
         communities=communities,
         hub_files=hub_files,
         mermaid_dependency=mermaid_dep,
+        mermaid_node_paths=mermaid_node_paths,
         built_at=utc_now_iso(),
     )
 
@@ -782,7 +824,10 @@ def compute_extraction_slice(
     max_depth: int = 2,
 ) -> ExtractionSliceResponse:
     """Compute transitive dependencies and upstream callers for extracting a file or module community."""
-    clean_target = target_path.strip().lstrip("./")
+    clean_target = target_path.strip()
+    if clean_target.startswith("./"):
+        clean_target = clean_target[2:]
+    clean_target = clean_target.lstrip("/")
     node_map = {n.file_path: n for n in graph.nodes}
 
     # Match exact file or directory/community prefix
@@ -799,6 +844,16 @@ def compute_extraction_slice(
             target_path=clean_target,
             summary=f"当前图谱中未索引到 `{clean_target}`，建议点击「重建图谱」或在源码树中直接查看该文件。",
         )
+
+    # Rank seed files by structural hubness so community slices surface core files rather than __init__.py
+    seeds.sort(
+        key=lambda fp: (
+            node_map[fp].in_degree * 2 + node_map[fp].out_degree,
+            len(node_map[fp].symbols),
+            0 if fp.endswith("__init__.py") else 1,
+        ),
+        reverse=True,
+    )
 
     out_adj: dict[str, list[str]] = defaultdict(list)
     in_adj: dict[str, list[str]] = defaultdict(list)
@@ -824,9 +879,10 @@ def compute_extraction_slice(
     deps = _bfs(out_adj)
     callers = _bfs(in_adj)
 
-    # Recommend up to 4 files to attach to AI Q&A
+    # Recommend up to 4 highest-signal files to attach to AI Q&A
     bundle: list[str] = []
-    for fp in [*seeds[:2], *deps[:3]]:
+    seed_quota = 4 if not deps else 2
+    for fp in [*seeds[:seed_quota], *deps[:3]]:
         if fp not in bundle:
             bundle.append(fp)
         if len(bundle) >= 4:

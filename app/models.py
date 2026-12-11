@@ -178,6 +178,7 @@ class CodeGraphSummary(BaseModel):
     communities: list[CodeCommunity] = Field(default_factory=list)
     hub_files: list[str] = Field(default_factory=list)
     mermaid_dependency: str = ""
+    mermaid_node_paths: dict[str, str] = Field(default_factory=dict)
     built_at: str = ""
 
 
