@@ -321,16 +321,29 @@ async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         raw_repos = args.get("repos") or []
         if not isinstance(raw_repos, list) or len(raw_repos) < 2:
             return _tool_text("repos 参数至少需要包含 2 个 GitHub 仓库。", is_error=True)
+        unique_names: list[str] = []
+        seen_lower: set[str] = set()
+        for raw_name in raw_repos:
+            fn = parse_repo_identifier(str(raw_name))
+            if fn and fn.lower() not in seen_lower:
+                seen_lower.add(fn.lower())
+                unique_names.append(fn)
+            if len(unique_names) >= 5:
+                break
+        if len(unique_names) < 2:
+            return _tool_text("去重后有效仓库不足 2 个，无法生成横向对比矩阵。", is_error=True)
+
         requirement = str(args.get("requirement") or "")
         cfg = await db.get_runtime_config()
-        analyzed: list[AnalyzedRepo] = []
+        sem = asyncio.Semaphore(3)
+
         async with GitHubCrawler(token=cfg.github_token) as crawler:
-            for raw_name in raw_repos[:5]:
-                fn = parse_repo_identifier(str(raw_name))
-                if not fn:
-                    continue
+
+            async def _resolve_one(fn: str) -> AnalyzedRepo | None:
                 item = await _load_analyzed_repo(fn)
-                if item is None:
+                if item is not None:
+                    return item
+                async with sem:
                     try:
                         meta, ext = await asyncio.gather(
                             crawler.fetch_repository_details(fn),
@@ -338,12 +351,13 @@ async def _call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
                         )
                         health = evaluate_health(meta, external=ext)
                         analysis = await analyze_repository(meta, health, requirement or "多项目横向对比分析", cfg)
-                        item = await db.upsert_repository(meta, health, analysis=analysis, requirement=requirement)
+                        return await db.upsert_repository(meta, health, analysis=analysis, requirement=requirement)
                     except Exception:
-                        continue
-                if item is not None:
-                    analyzed.append(item)
+                        return None
 
+            resolved = await asyncio.gather(*(_resolve_one(fn) for fn in unique_names))
+
+        analyzed = [it for it in resolved if it is not None]
         if len(analyzed) < 2:
             return _tool_text("有效仓库不足 2 个，无法生成横向对比矩阵。", is_error=True)
         report = await generate_comparison(analyzed, requirement, cfg)

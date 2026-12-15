@@ -23,6 +23,7 @@ const state = {
   diagramMode: "architecture",
   activeCodeGraph: null,
   isBuildingGraph: false,
+  isLoadingSlice: false,
   activeGraphSlice: null,
   isStreaming: false,
   abortController: null,
@@ -137,7 +138,9 @@ function switchView(viewName) {
 function switchInputMode(mode) {
   state.inputMode = mode;
   document.querySelectorAll(".segment-btn").forEach((btn) => {
-    btn.classList.toggle("is-active", btn.dataset.inputMode === mode);
+    const active = btn.dataset.inputMode === mode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
   });
   $("discover-form").classList.toggle("is-hidden", mode !== "requirement");
   $("direct-form").classList.toggle("is-hidden", mode !== "direct");
@@ -292,7 +295,16 @@ async function saveSettings(e) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!resp.ok) throw new Error("保存配置失败");
+    if (!resp.ok) {
+      let msg = "保存配置失败";
+      try {
+        const errData = await resp.json();
+        if (errData && errData.detail) msg = String(errData.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
     await loadSystemStatus(true);
     closeSettingsModal();
     showToast("配置已保存");
@@ -336,11 +348,21 @@ async function loadRecentSessions() {
     list.querySelectorAll(".history-delete-btn").forEach((btn) => {
       btn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        const id = btn.dataset.delSession;
-        const delResp = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
-        if (delResp.ok) {
-          showToast("已删除历史调研记录");
-          loadRecentSessions();
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const id = btn.dataset.delSession;
+          const delResp = await fetch(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+          if (delResp.ok) {
+            showToast("已删除历史调研记录");
+            loadRecentSessions();
+          } else {
+            showToast("删除历史记录失败");
+          }
+        } catch {
+          showToast("删除历史记录失败");
+        } finally {
+          btn.disabled = false;
         }
       });
     });
@@ -456,8 +478,19 @@ async function handleDiscoverSubmit(e) {
     });
 
     if (!resp.ok || !resp.body) {
-      const text = await resp.text();
-      throw new Error(text || "检索请求失败");
+      let msg = "检索请求失败";
+      try {
+        const errData = await resp.json();
+        if (typeof errData.detail === "string") {
+          msg = errData.detail;
+        } else if (Array.isArray(errData.detail) && errData.detail.length) {
+          msg = errData.detail.map((d) => d.msg || "").filter(Boolean).join("；") || msg;
+        }
+      } catch {
+        const text = await resp.text().catch(() => "");
+        if (text) msg = text;
+      }
+      throw new Error(msg);
     }
 
     const reader = resp.body.getReader();
@@ -546,6 +579,10 @@ function handleStreamEvent(eventName, data) {
 // ---- Direct Repo URL Analysis ----
 async function handleDirectSubmit(e) {
   e.preventDefault();
+  if (state.isStreaming) {
+    showToast("请先停止当前正在进行的检索任务");
+    return;
+  }
   const raw = $("direct-repos-input").value.trim();
   const repos = raw
     .split(/[\n,;]+/)
@@ -623,6 +660,11 @@ async function handleDirectSubmit(e) {
 // ---- Batch Export ----
 async function exportBatch(format) {
   if (!state.discoverResults.length) return;
+  const sorted = sortRepos(state.discoverResults, $("results-sort-select").value);
+  const filtered = state.discoverRefFilter
+    ? sorted.filter((it) => it.analysis.reference_type === state.discoverRefFilter)
+    : sorted;
+  const exportItems = filtered.length ? filtered : sorted;
   try {
     const resp = await fetch("/api/export/batch", {
       method: "POST",
@@ -630,7 +672,7 @@ async function exportBatch(format) {
       body: JSON.stringify({
         requirement: state.currentRequirement,
         format,
-        items: sortRepos(state.discoverResults, $("results-sort-select").value),
+        items: exportItems,
       }),
     });
     if (!resp.ok) throw new Error("导出失败");
@@ -963,6 +1005,7 @@ async function openDrawer(item) {
   state.diagramMode = "architecture";
   state.activeCodeGraph = null;
   state.isBuildingGraph = false;
+  state.isLoadingSlice = false;
   state.activeGraphSlice = null;
 
   const targetFullName = item.repo.full_name;
@@ -973,7 +1016,9 @@ async function openDrawer(item) {
   $("drawer-btn-compare").textContent = state.selectedCompare.has(targetFullName) ? "已选对比" : "对比";
 
   document.querySelectorAll(".drawer-tab").forEach((t) => {
-    t.classList.toggle("is-active", t.dataset.drawerTab === "overview");
+    const active = t.dataset.drawerTab === "overview";
+    t.classList.toggle("is-active", active);
+    t.setAttribute("aria-selected", active ? "true" : "false");
   });
   renderDrawerBody({ resetScroll: true });
   $("drawer-backdrop").classList.remove("is-hidden");
@@ -1061,8 +1106,9 @@ async function buildCodeGraph(forceRefresh = false) {
 
 async function loadExtractionSlice(targetPath) {
   const item = state.activeDrawerRepo;
-  if (!item) return;
+  if (!item || state.isLoadingSlice) return;
   const targetFullName = item.repo.full_name;
+  state.isLoadingSlice = true;
   try {
     const resp = await fetch(
       `/api/repos/${encodeRepoPath(targetFullName)}/graph/slice?path=${encodeURIComponent(targetPath)}`
@@ -1077,6 +1123,8 @@ async function loadExtractionSlice(targetPath) {
     }
   } catch (err) {
     showToast(err.message || "抽取分析失败");
+  } finally {
+    state.isLoadingSlice = false;
   }
 }
 
@@ -1122,7 +1170,9 @@ function closeDrawer() {
 function switchDrawerTab(tabName) {
   state.activeDrawerTab = tabName;
   document.querySelectorAll(".drawer-tab").forEach((t) => {
-    t.classList.toggle("is-active", t.dataset.drawerTab === tabName);
+    const active = t.dataset.drawerTab === tabName;
+    t.classList.toggle("is-active", active);
+    t.setAttribute("aria-selected", active ? "true" : "false");
   });
   renderDrawerBody({ resetScroll: true });
 }
@@ -2104,16 +2154,22 @@ function renderCompareQuickPickList() {
 
 function findBestWinnersForRow(row, names) {
   const dim = row.dimension || "";
-  if (!dim.includes("匹配度") && !dim.includes("健康度") && !dim.includes("社区规模")) {
+  const isExternal = dim.includes("权威安全");
+  if (!dim.includes("匹配度") && !dim.includes("健康度") && !dim.includes("社区规模") && !isExternal) {
     return new Set();
   }
   let maxVal = -1;
   const scores = new Map();
   for (const name of names) {
     const text = String((row.values && row.values[name]) || "");
-    const match = dim.includes("社区规模")
-      ? text.match(/★\s*([\d,]+)/)
-      : text.match(/(\d+)\s*\/\s*100/);
+    let match = null;
+    if (dim.includes("社区规模")) {
+      match = text.match(/★\s*([\d,]+)/);
+    } else if (isExternal) {
+      match = text.match(/Scorecard\s+([\d.]+)\s*\/\s*10/i);
+    } else {
+      match = text.match(/(\d+)\s*\/\s*100/);
+    }
     if (match) {
       const val = Number(match[1].replaceAll(",", ""));
       if (!Number.isNaN(val)) {
@@ -2260,11 +2316,28 @@ async function loadPastComparisons() {
     list.querySelectorAll(".history-card-del").forEach((btn) => {
       btn.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        const cid = btn.dataset.delCmp;
-        const delResp = await fetch(`/api/comparisons/${encodeURIComponent(cid)}`, { method: "DELETE" });
-        if (delResp.ok) {
-          showToast("已删除对比记录");
-          loadPastComparisons();
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const cid = btn.dataset.delCmp;
+          const delResp = await fetch(`/api/comparisons/${encodeURIComponent(cid)}`, { method: "DELETE" });
+          if (delResp.ok) {
+            if (state.currentComparison && state.currentComparison.id === cid) {
+              state.currentComparison = null;
+              $("compare-result").classList.add("is-hidden");
+              $("compare-result").innerHTML = "";
+              $("btn-export-compare-md").classList.add("is-hidden");
+              $("btn-copy-compare-md").classList.add("is-hidden");
+            }
+            showToast("已删除对比记录");
+            loadPastComparisons();
+          } else {
+            showToast("删除对比记录失败");
+          }
+        } catch {
+          showToast("删除对比记录失败");
+        } finally {
+          btn.disabled = false;
         }
       });
     });

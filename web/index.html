@@ -54,8 +54,8 @@
           </div>
 
           <div class="segment-control" role="tablist" aria-label="检索方式">
-            <button type="button" class="segment-btn is-active" data-input-mode="requirement" id="switch-requirement">按需求搜索</button>
-            <button type="button" class="segment-btn" data-input-mode="direct" id="switch-direct">指定仓库链接</button>
+            <button type="button" class="segment-btn is-active" role="tab" aria-selected="true" data-input-mode="requirement" id="switch-requirement">按需求搜索</button>
+            <button type="button" class="segment-btn" role="tab" aria-selected="false" data-input-mode="direct" id="switch-direct">指定仓库链接</button>
           </div>
 
           <!-- Requirement Mode -->
@@ -300,6 +300,8 @@
           <option value="Go">Go</option>
           <option value="Rust">Rust</option>
           <option value="Java">Java</option>
+          <option value="C#">C#</option>
+          <option value="PHP">PHP</option>
         </select>
         <select id="library-tag-filter" aria-label="按标签筛选">
           <option value="">全部标签</option>
@@ -415,11 +417,11 @@
       </div>
 
       <div class="drawer-tabs" role="tablist">
-        <button type="button" class="drawer-tab is-active" data-drawer-tab="overview">功能与可复用模块</button>
-        <button type="button" class="drawer-tab" data-drawer-tab="architecture">技术栈与源码浏览</button>
-        <button type="button" class="drawer-tab" data-drawer-tab="ask">AI 追问与笔记</button>
-        <button type="button" class="drawer-tab" data-drawer-tab="health">健康度评估</button>
-        <button type="button" class="drawer-tab" data-drawer-tab="readme">README 摘要</button>
+        <button type="button" class="drawer-tab is-active" role="tab" aria-selected="true" data-drawer-tab="overview">功能与可复用模块</button>
+        <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-drawer-tab="architecture">技术栈与源码浏览</button>
+        <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-drawer-tab="ask">AI 追问与笔记</button>
+        <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-drawer-tab="health">健康度评估</button>
+        <button type="button" class="drawer-tab" role="tab" aria-selected="false" data-drawer-tab="readme">README 摘要</button>
       </div>
 
       <div class="drawer-body" id="drawer-body"></div>

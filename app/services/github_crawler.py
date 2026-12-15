@@ -156,7 +156,7 @@ class GitHubCrawler:
         self._headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "RepoScout/0.2 (+https://github.com)",
+            "User-Agent": "RepoScout/0.3 (+https://github.com)",
         }
         if self.token:
             self._headers["Authorization"] = f"Bearer {self.token}"
@@ -187,7 +187,7 @@ class GitHubCrawler:
         )
 
     def _make_raw_client(self) -> httpx.AsyncClient:
-        raw_headers = {"User-Agent": "RepoScout/0.2 (+https://github.com)"}
+        raw_headers = {"User-Agent": "RepoScout/0.3 (+https://github.com)"}
         if self.token:
             raw_headers["Authorization"] = f"Bearer {self.token}"
         return httpx.AsyncClient(
@@ -466,17 +466,22 @@ class GitHubCrawler:
         max_chars: int = 18000,
     ) -> tuple[str, bool, str]:
         """Fetch an arbitrary repository file on demand (raw.githubusercontent.com first, REST fallback)."""
-        clean_path = file_path.strip().lstrip("/")
-        if not clean_path or ".." in clean_path.split("/"):
+        clean_path = file_path.strip().replace("\\", "/").lstrip("/")
+        if (
+            not clean_path
+            or "\x00" in clean_path
+            or any(seg in {"", ".", ".."} for seg in clean_path.split("/"))
+        ):
             raise ValueError("非法文件路径")
 
         encoded_path = "/".join(quote(seg, safe="") for seg in clean_path.split("/"))
+        encoded_branch_raw = quote(branch, safe="/")
         raw_client = self._raw_client or self._make_raw_client()
         api_client = self._api_client or self._make_api_client()
         owns_raw = self._raw_client is None
         owns_api = self._api_client is None
         try:
-            raw_resp = await raw_client.get(f"/{full_name}/{branch}/{encoded_path}")
+            raw_resp = await raw_client.get(f"/{full_name}/{encoded_branch_raw}/{encoded_path}")
             if raw_resp.status_code == 200:
                 text = raw_resp.text
                 truncated = len(text) > max_chars
@@ -509,16 +514,29 @@ class GitHubCrawler:
         full_name: str,
         branch: str,
     ) -> str:
-        # 1. Try raw.githubusercontent.com first (0 API quota!)
-        for fname in README_CANDIDATES:
+        encoded_branch = quote(branch, safe="/")
+
+        async def _try_raw(fname: str) -> str:
             try:
-                resp = await raw_client.get(f"/{full_name}/{branch}/{fname}")
+                resp = await raw_client.get(f"/{full_name}/{encoded_branch}/{fname}")
                 if resp.status_code == 200 and resp.text.strip():
                     return resp.text.strip()
             except Exception:
-                continue
+                return ""
+            return ""
 
-        # 2. Fallback to REST API if custom README filename exists
+        # 1. Try canonical README.md first (hits >90% of repos in 1 zero-quota request)
+        first_hit = await _try_raw(README_CANDIDATES[0])
+        if first_hit:
+            return first_hit
+
+        # 2. Concurrently probe alternate casing/extensions on raw.githubusercontent.com (0 API quota)
+        fallback_hits = await asyncio.gather(*(_try_raw(fname) for fname in README_CANDIDATES[1:]))
+        for hit in fallback_hits:
+            if hit:
+                return hit
+
+        # 3. Fallback to REST API if custom README filename exists
         try:
             resp = await api_client.get(f"/repos/{full_name}/readme")
             self._update_rate_limit(resp)
@@ -534,7 +552,8 @@ class GitHubCrawler:
 
     async def _fetch_tree(self, client: httpx.AsyncClient, full_name: str, branch: str) -> list[str]:
         try:
-            resp = await client.get(f"/repos/{full_name}/git/trees/{branch}", params={"recursive": "1"})
+            encoded_branch = quote(branch, safe="")
+            resp = await client.get(f"/repos/{full_name}/git/trees/{encoded_branch}", params={"recursive": "1"})
             self._update_rate_limit(resp)
             if resp.status_code != 200:
                 return []
@@ -620,10 +639,12 @@ class GitHubCrawler:
         if not targets:
             return {}
 
+        encoded_branch = quote(branch, safe="/")
+
         async def _get_file(filename: str) -> tuple[str, str]:
             encoded_path = "/".join(quote(seg, safe="") for seg in filename.split("/"))
             try:
-                raw_resp = await raw_client.get(f"/{full_name}/{branch}/{encoded_path}")
+                raw_resp = await raw_client.get(f"/{full_name}/{encoded_branch}/{encoded_path}")
                 if raw_resp.status_code == 200 and raw_resp.text.strip():
                     return filename, raw_resp.text[:3500]
             except Exception:

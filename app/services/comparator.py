@@ -406,6 +406,8 @@ def render_batch_csv(items: list[AnalyzedRepo]) -> str:
             "推荐定位",
             "健康度",
             "健康等级",
+            "OpenSSF Scorecard",
+            "OpenDigger Bus Factor",
             "Stars",
             "Forks",
             "主语言",
@@ -418,6 +420,13 @@ def render_batch_csv(items: list[AnalyzedRepo]) -> str:
         ]
     )
     for item in items:
+        ext = item.health.external
+        scorecard_val = f"{ext.scorecard.score:.1f}/10" if (ext and ext.scorecard is not None) else ""
+        bus_factor_val = (
+            ext.opendigger.bus_factor
+            if (ext and ext.opendigger is not None and ext.opendigger.bus_factor is not None)
+            else ""
+        )
         row = [
             item.repo.full_name,
             item.repo.html_url,
@@ -425,6 +434,8 @@ def render_batch_csv(items: list[AnalyzedRepo]) -> str:
             item.analysis.reference_type,
             item.health.total_score,
             item.health.grade,
+            scorecard_val,
+            bus_factor_val,
             item.repo.stars,
             item.repo.forks,
             item.repo.language,
@@ -446,15 +457,16 @@ def render_batch_markdown(requirement: str, items: list[AnalyzedRepo]) -> str:
         f"- **调研需求**: {requirement or '多项目调研'}",
         f"- **候选数量**: {len(items)} 个",
         "",
-        "| 排名 | 仓库 | 匹配度 | 定位 | 健康度 | Stars | 协议 | 架构模式 | 可复用模块 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| 排名 | 仓库 | 匹配度 | 定位 | 健康度 | 安全与生态 | Stars | 协议 | 架构模式 | 可复用模块 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for idx, it in enumerate(items, 1):
         mods = _escape_md_cell(" / ".join(m.name for m in it.analysis.reusable_modules[:2]) or "-")
+        ext_cell = _escape_md_cell(_format_external_cell(it))
         lines.append(
             f"| {idx} | [{_escape_md_cell(it.repo.full_name)}]({it.repo.html_url}) | {it.analysis.match_score} | "
             f"{_escape_md_cell(it.analysis.reference_type)} | {it.health.total_score} ({_escape_md_cell(it.health.grade)}) | "
-            f"{it.repo.stars:,} | {_escape_md_cell(it.health.license_type)} | {_escape_md_cell(it.analysis.architecture.pattern)} | {mods} |"
+            f"{ext_cell} | {it.repo.stars:,} | {_escape_md_cell(it.health.license_type)} | {_escape_md_cell(it.analysis.architecture.pattern)} | {mods} |"
         )
     lines.append("")
     for idx, it in enumerate(items, 1):

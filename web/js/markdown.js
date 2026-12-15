@@ -51,7 +51,15 @@ export function renderCleanMarkdown(raw) {
   if (!raw || !raw.trim()) {
     return "<p>该仓库未提供 README 或抓取为空。</p>";
   }
-  const text = raw
+  // Protect fenced code blocks before cleaning raw HTML wrappers / badges so HTML/JSX snippets stay intact
+  const fencedBlocks = [];
+  const protectedRaw = raw.replace(/(^|\r?\n)[ \t]*```[^\n]*\r?\n([\s\S]*?)\r?\n[ \t]*```(?=\r?\n|$)/g, (_, lead, code) => {
+    const idx = fencedBlocks.length;
+    fencedBlocks.push(code);
+    return `${lead}\n\u0000FENCED_BLOCK_${idx}\u0000\n`;
+  });
+
+  const text = protectedRaw
     .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/<img[^>]*>/gi, "")
     .replace(/<\/?(div|p|span|center|picture|source|a|br|hr|table|tr|td|th|thead|tbody|details|summary)[^>]*>/gi, "\n")
@@ -75,6 +83,14 @@ export function renderCleanMarkdown(raw) {
     const rawLine = lines[i];
     const line = rawLine.trimEnd();
     const trimmed = line.trim();
+
+    const fencedToken = trimmed.match(/^\u0000FENCED_BLOCK_(\d+)\u0000$/);
+    if (fencedToken && !inCode) {
+      closeList();
+      const code = fencedBlocks[Number(fencedToken[1])] ?? "";
+      out.push(`<pre><code>${escapeHtml(code)}</code></pre>`);
+      continue;
+    }
 
     if (trimmed.startsWith("```")) {
       closeList();

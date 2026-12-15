@@ -351,3 +351,136 @@ def test_heuristic_ignores_hidden_and_example_module_paths():
     assert "examples/tutorial/auth/" not in hints
     assert all(m.name != "工作流引擎模块" for m in analysis.reusable_modules)
 
+
+@pytest.mark.asyncio
+async def test_library_search_cjk_and_multi_token_substring_fallback(tmp_path):
+    db._db_path = tmp_path / "cjk_fts.db"
+    await db.init()
+
+    meta = RepoMetadata(
+        full_name="acme/flow-engine",
+        name="flow-engine",
+        owner="acme",
+        html_url="https://github.com/acme/flow-engine",
+        description="可视化工作流编排引擎",
+        language="Python",
+        stars=900,
+        license_spdx="MIT",
+        tree_paths=["app/main.py"],
+    )
+    health = evaluate_health(meta)
+    analysis = analyze_repo_heuristic(meta, health, "工作流编排与节点调度")
+    await db.upsert_repository(meta, health, analysis=analysis, requirement="工作流编排与节点调度")
+
+    # Mid-string CJK token ("编排") misses FTS5 unicode61 prefix match, must succeed via fallback
+    by_mid_cjk = await db.list_repositories(query="编排")
+    assert len(by_mid_cjk) == 1
+    assert by_mid_cjk[0].repo.full_name == "acme/flow-engine"
+
+    # Multi-token mixed query across language + mid-string CJK token
+    by_mixed = await db.list_repositories(query="python 编排")
+    assert len(by_mixed) == 1
+    assert by_mixed[0].repo.full_name == "acme/flow-engine"
+
+    # Non-matching token still returns empty
+    assert await db.list_repositories(query="编排 kubernetes") == []
+
+
+@pytest.mark.asyncio
+async def test_settings_url_validation_and_compare_deduplication(tmp_path):
+    db._db_path = tmp_path / "settings_cmp.db"
+    await db.init()
+
+    meta = RepoMetadata(
+        full_name="acme/demo-app",
+        name="demo-app",
+        owner="acme",
+        html_url="https://github.com/acme/demo-app",
+        description="Demo app",
+        language="Python",
+        stars=300,
+        license_spdx="MIT",
+        tree_paths=["app.py"],
+    )
+    health = evaluate_health(meta)
+    analysis = analyze_repo_heuristic(meta, health, "demo")
+    await db.upsert_repository(meta, health, analysis=analysis, requirement="demo")
+
+    app = create_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # Invalid URL scheme rejected immediately on PUT /api/settings
+        bad_resp = await client.put("/api/settings", json={"llm_api_base": "file:///etc/passwd"})
+        assert bad_resp.status_code == 400
+
+        # Valid URL normalized without trailing slash
+        ok_resp = await client.put("/api/settings", json={"llm_api_base": "https://api.openai.com/v1/"})
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["llm_api_base"] == "https://api.openai.com/v1"
+
+        # Case-variant duplicate repos rejected by /api/compare
+        dup_cmp = await client.post(
+            "/api/compare",
+            json={"repo_full_names": ["acme/demo-app", "ACME/DEMO-APP"], "requirement": "test"},
+        )
+        assert dup_cmp.status_code == 400
+
+        # Case-variant duplicate repos rejected by MCP compare_repos
+        mcp_dup = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "compare_repos", "arguments": {"repos": ["acme/demo-app", "ACME/DEMO-APP"]}},
+            },
+        )
+        assert mcp_dup.status_code == 200
+        assert mcp_dup.json()["result"]["isError"] is True
+
+
+@pytest.mark.asyncio
+async def test_crawler_rejects_backslash_and_null_byte_paths():
+    from app.services.github_crawler import GitHubCrawler
+
+    crawler = GitHubCrawler()
+    with pytest.raises(ValueError):
+        await crawler.fetch_file_content("acme/demo", "main", r"src\..\secrets.env")
+    with pytest.raises(ValueError):
+        await crawler.fetch_file_content("acme/demo", "main", "src/app.py\x00.txt")
+
+
+def test_batch_exports_include_external_scorecard_and_bus_factor():
+    from app.models import AnalyzedRepo, ExternalHealthMetrics, OpenDiggerSummary, ScorecardSummary
+    from app.services.comparator import render_batch_csv, render_batch_markdown
+
+    meta = RepoMetadata(
+        full_name="acme/secure-lib",
+        name="secure-lib",
+        owner="acme",
+        html_url="https://github.com/acme/secure-lib",
+        description="Secure library",
+        language="Python",
+        stars=1500,
+        license_spdx="MIT",
+        tree_paths=["src/lib.py"],
+    )
+    ext = ExternalHealthMetrics(
+        scorecard=ScorecardSummary(score=8.4, date="2026-12-10"),
+        opendigger=OpenDiggerSummary(openrank=42.1, bus_factor=9, latest_month="2026-11"),
+    )
+    health = evaluate_health(meta, external=ext)
+    analysis = analyze_repo_heuristic(meta, health, "security library")
+    item = AnalyzedRepo(repo=meta, health=health, analysis=analysis, requirement="security library")
+
+    csv_out = render_batch_csv([item])
+    assert "OpenSSF Scorecard" in csv_out
+    assert "OpenDigger Bus Factor" in csv_out
+    assert "8.4/10" in csv_out
+    assert ",9," in csv_out
+
+    md_out = render_batch_markdown("security library", [item])
+    assert "Scorecard 8.4/10" in md_out
+    assert "Bus Factor 9" in md_out
+
+

@@ -54,7 +54,7 @@ from app.services.github_crawler import (
     parse_repo_identifier,
 )
 from app.services.health_evaluator import evaluate_health
-from app.services.llm_client import is_llm_configured
+from app.services.llm_client import LLMClientError, is_llm_configured, validate_llm_base_url
 from app.services.query_planner import plan_github_queries
 
 router = APIRouter(prefix="/api", tags=["reposcout"])
@@ -162,10 +162,16 @@ async def get_settings() -> PublicRuntimeConfig:
 
 @router.put("/settings", response_model=PublicRuntimeConfig)
 async def update_settings(body: UpdateSettingsRequest) -> PublicRuntimeConfig:
+    validated_base = body.llm_api_base
+    if validated_base is not None and validated_base.strip():
+        try:
+            validated_base = validate_llm_base_url(validated_base)
+        except LLMClientError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     _invalidate_rate_limit_cache()
     return await db.update_runtime_config(
         github_token=body.github_token,
-        llm_api_base=body.llm_api_base,
+        llm_api_base=validated_base,
         llm_api_key=body.llm_api_key,
         llm_model=body.llm_model,
     )
@@ -625,7 +631,9 @@ async def get_repo_file(
     repo: str,
     path: str = Query(..., min_length=1, max_length=500),
 ) -> FileContentResponse:
-    full_name = f"{owner}/{repo}"
+    full_name = parse_repo_identifier(f"{owner}/{repo}")
+    if not full_name:
+        raise HTTPException(status_code=400, detail="无效的 GitHub 仓库标识")
     cached = await db.get_cached_repo(full_name)
     branch = cached[0].default_branch if cached else "main"
     cfg = await db.get_runtime_config()
@@ -658,9 +666,11 @@ async def ask_repo_question(owner: str, repo: str, body: RepoAskRequest) -> Repo
     code_graph = await db.get_code_graph(item.repo.full_name)
 
     file_snippets: dict[str, str] = {}
-    if body.file_paths:
+    unique_paths = list(dict.fromkeys(p.strip() for p in body.file_paths if p and p.strip()))[:4]
+    if unique_paths:
         async with GitHubCrawler(token=cfg.github_token) as crawler:
-            for fpath in body.file_paths[:4]:
+
+            async def _fetch_snippet(fpath: str) -> tuple[str, str]:
                 try:
                     content, _, _ = await crawler.fetch_file_content(
                         item.repo.full_name,
@@ -668,10 +678,14 @@ async def ask_repo_question(owner: str, repo: str, body: RepoAskRequest) -> Repo
                         fpath,
                         max_chars=8000,
                     )
-                    if content:
-                        file_snippets[fpath] = content
+                    return fpath, content or ""
                 except Exception:
-                    continue
+                    return fpath, ""
+
+            fetched = await asyncio.gather(*(_fetch_snippet(fp) for fp in unique_paths))
+            for fpath, content in fetched:
+                if content:
+                    file_snippets[fpath] = content
 
     return await answer_repo_question(
         item.repo,
@@ -731,44 +745,60 @@ async def delete_repo(owner: str, repo: str) -> dict:
 
 @router.post("/compare", response_model=ComparisonReport)
 async def compare_repos(body: CompareRequest) -> ComparisonReport:
+    unique_names: list[str] = []
+    seen_lower: set[str] = set()
+    for raw_name in body.repo_full_names:
+        parsed = parse_repo_identifier(raw_name) or raw_name.strip()
+        if parsed and parsed.lower() not in seen_lower:
+            seen_lower.add(parsed.lower())
+            unique_names.append(parsed)
+
+    if len(unique_names) < 2:
+        raise HTTPException(status_code=400, detail="至少需要 2 个不同的有效项目才能进行横向对比")
+
     cfg = await db.get_runtime_config()
-    analyzed_list: list[AnalyzedRepo] = []
+    semaphore = asyncio.Semaphore(3)
 
     async with GitHubCrawler(token=cfg.github_token) as crawler:
-        for raw_name in body.repo_full_names:
-            full_name = parse_repo_identifier(raw_name) or raw_name.strip()
+
+        async def _resolve_repo(full_name: str) -> AnalyzedRepo | None:
             cached = await db.get_cached_repo(full_name)
             if cached and cached[2]:
                 meta, health, analysis, bookmarked, req, user_note, user_tags = cached
-                analyzed_list.append(
-                    _ensure_architecture_diagram(
-                        AnalyzedRepo(
-                            repo=meta,
-                            health=health,
-                            analysis=analysis,
-                            requirement=req,
-                            analyzed_at=meta.crawled_at or utc_now_iso(),
-                            bookmarked=bookmarked,
-                            user_note=user_note,
-                            user_tags=user_tags,
-                        )
+                return _ensure_architecture_diagram(
+                    AnalyzedRepo(
+                        repo=meta,
+                        health=health,
+                        analysis=analysis,
+                        requirement=req,
+                        analyzed_at=meta.crawled_at or utc_now_iso(),
+                        bookmarked=bookmarked,
+                        user_note=user_note,
+                        user_tags=user_tags,
                     )
                 )
-            else:
-                try:
-                    meta, ext_metrics = await asyncio.gather(
-                        crawler.fetch_repository_details(full_name),
-                        fetch_external_health_metrics(full_name),
-                    )
-                except GitHubRateLimitError as exc:
-                    raise HTTPException(status_code=429, detail=str(exc)) from exc
-                except ValueError as exc:
-                    raise HTTPException(status_code=404, detail=str(exc)) from exc
+            async with semaphore:
+                meta, ext_metrics = await asyncio.gather(
+                    crawler.fetch_repository_details(full_name),
+                    fetch_external_health_metrics(full_name),
+                )
                 health = evaluate_health(meta, external=ext_metrics)
                 analysis = await analyze_repository(meta, health, body.requirement or "多项目横向对比分析", cfg)
                 saved = await db.upsert_repository(meta, health, analysis=analysis, requirement=body.requirement)
-                if saved:
-                    analyzed_list.append(_ensure_architecture_diagram(saved))
+                return _ensure_architecture_diagram(saved) if saved else None
+
+        outcomes = await asyncio.gather(*(_resolve_repo(fn) for fn in unique_names), return_exceptions=True)
+
+    analyzed_list: list[AnalyzedRepo] = []
+    for outcome in outcomes:
+        if isinstance(outcome, GitHubRateLimitError):
+            raise HTTPException(status_code=429, detail=str(outcome))
+        if isinstance(outcome, ValueError):
+            raise HTTPException(status_code=404, detail=str(outcome))
+        if isinstance(outcome, Exception):
+            raise HTTPException(status_code=502, detail=f"获取对比项目失败：{outcome}")
+        if outcome is not None:
+            analyzed_list.append(outcome)
 
     if len(analyzed_list) < 2:
         raise HTTPException(status_code=400, detail="至少需要 2 个有效项目才能进行横向对比")

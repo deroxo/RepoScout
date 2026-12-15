@@ -462,13 +462,17 @@ class Database:
                 row = await cur.fetchone()
                 if not row:
                     return None
-                meta = RepoMetadata.model_validate_json(row["metadata_json"])
-                health = HealthReport.model_validate_json(row["health_json"])
-                analysis = (
-                    RepoAnalysis.model_validate_json(row["latest_analysis_json"])
-                    if row["latest_analysis_json"]
-                    else None
-                )
+                try:
+                    meta = RepoMetadata.model_validate_json(row["metadata_json"])
+                    health = HealthReport.model_validate_json(row["health_json"])
+                    analysis = (
+                        RepoAnalysis.model_validate_json(row["latest_analysis_json"])
+                        if row["latest_analysis_json"]
+                        else None
+                    )
+                    tags = json.loads(row["user_tags_json"] or "[]")
+                except Exception:
+                    return None
                 return (
                     meta,
                     health,
@@ -476,7 +480,7 @@ class Database:
                     bool(row["bookmarked"]),
                     row["latest_requirement"] or "",
                     row["user_note"] or "",
-                    json.loads(row["user_tags_json"] or "[]"),
+                    tags if isinstance(tags, list) else [],
                 )
 
     async def get_stats(self) -> dict[str, int]:
@@ -513,12 +517,16 @@ class Database:
                 (full_name, limit),
             ) as cur:
                 async for row in cur:
+                    try:
+                        parsed_analysis = RepoAnalysis.model_validate_json(row["analysis_json"])
+                    except Exception:
+                        continue
                     items.append(
                         AnalysisHistoryItem(
                             id=row["id"],
                             full_name=row["full_name"],
                             requirement=row["requirement"],
-                            analysis=RepoAnalysis.model_validate_json(row["analysis_json"]),
+                            analysis=parsed_analysis,
                             created_at=row["created_at"],
                         )
                     )
@@ -553,7 +561,10 @@ class Database:
                             """,
                             (fts_q, max(limit * 4, 200)),
                         ) as cur:
-                            matched_names = [row[0] async for row in cur]
+                            fts_hits = [row[0] async for row in cur]
+                    # SQLite FTS5 unicode61 does not segment CJK substrings or mid-word tokens;
+                    # fall back to token-aware substring matching whenever FTS5 yields 0 hits.
+                    matched_names = fts_hits if fts_hits else None
                 except Exception:
                     matched_names = None
 
@@ -568,8 +579,6 @@ class Database:
             sql += " AND bookmarked = 1"
 
         if matched_names is not None:
-            if not matched_names:
-                return []
             placeholders = ",".join("?" for _ in matched_names)
             sql += f" AND full_name IN ({placeholders})"
             params.extend(matched_names)
@@ -582,7 +591,7 @@ class Database:
             params.append(limit)
 
         results: list[AnalyzedRepo] = []
-        q_lower = q_clean.lower()
+        q_tokens = [tok for tok in q_clean.lower().split() if tok]
 
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
@@ -593,7 +602,9 @@ class Database:
                         if lang_lower and repo.language.lower() != lang_lower:
                             continue
                         user_tags = json.loads(row["user_tags_json"] or "[]")
-                        if tag_lower and not any(t.lower() == tag_lower for t in user_tags):
+                        if not isinstance(user_tags, list):
+                            user_tags = []
+                        if tag_lower and not any(str(t).lower() == tag_lower for t in user_tags):
                             continue
 
                         health = HealthReport.model_validate_json(row["health_json"])
@@ -602,11 +613,11 @@ class Database:
                     except Exception:
                         continue
 
-                    if q_lower and matched_names is None:
+                    if q_tokens and matched_names is None:
                         haystack = self._compose_fts_blob(
                             repo, analysis, row["latest_requirement"] or "", user_note, user_tags
                         ).lower()
-                        if q_lower not in haystack:
+                        if not all(tok in haystack for tok in q_tokens):
                             continue
 
                     results.append(
@@ -785,7 +796,10 @@ class Database:
                 row = await cur.fetchone()
                 if not row:
                     return None
-                return CodeGraphSummary.model_validate_json(row["graph_json"])
+                try:
+                    return CodeGraphSummary.model_validate_json(row["graph_json"])
+                except Exception:
+                    return None
 
     async def save_search_session(
         self,
@@ -828,15 +842,19 @@ class Database:
                 (limit,),
             ) as cur:
                 async for row in cur:
-                    results = json.loads(row["results_json"])
+                    try:
+                        results = json.loads(row["results_json"])
+                        planned = json.loads(row["planned_queries_json"])
+                    except Exception:
+                        continue
                     sessions.append(
                         SearchSessionSummary(
                             id=row["id"],
                             requirement=row["requirement"],
-                            planned_queries=json.loads(row["planned_queries_json"]),
+                            planned_queries=planned if isinstance(planned, list) else [],
                             language=row["language"],
                             min_stars=row["min_stars"],
-                            repo_count=len(results),
+                            repo_count=len(results) if isinstance(results, list) else 0,
                             created_at=row["created_at"],
                         )
                     )
@@ -852,8 +870,17 @@ class Database:
                 row = await cur.fetchone()
                 if not row:
                     return None
-                raw_results = json.loads(row["results_json"])
-                results = [AnalyzedRepo.model_validate(item) for item in raw_results]
+                try:
+                    raw_results = json.loads(row["results_json"])
+                    planned_queries = json.loads(row["planned_queries_json"])
+                except Exception:
+                    return None
+                results: list[AnalyzedRepo] = []
+                for item in raw_results if isinstance(raw_results, list) else []:
+                    try:
+                        results.append(AnalyzedRepo.model_validate(item))
+                    except Exception:
+                        continue
 
                 # Single batched query to hydrate latest bookmark/note/tags (avoids N+1 queries)
                 if results:
@@ -869,10 +896,14 @@ class Database:
                         lower_names,
                     ) as c2:
                         async for srow in c2:
+                            try:
+                                tags = json.loads(srow["user_tags_json"] or "[]")
+                            except Exception:
+                                tags = []
                             state_map[srow["lname"]] = (
                                 bool(srow["bookmarked"]),
                                 srow["user_note"] or "",
-                                json.loads(srow["user_tags_json"] or "[]"),
+                                tags if isinstance(tags, list) else [],
                             )
                     for item in results:
                         live = state_map.get(item.repo.full_name.lower())
@@ -882,7 +913,7 @@ class Database:
                 return {
                     "id": row["id"],
                     "requirement": row["requirement"],
-                    "planned_queries": json.loads(row["planned_queries_json"]),
+                    "planned_queries": planned_queries if isinstance(planned_queries, list) else [],
                     "language": row["language"],
                     "min_stars": row["min_stars"],
                     "results": [r.model_dump() for r in results],
@@ -923,7 +954,10 @@ class Database:
                 (limit,),
             ) as cur:
                 async for row in cur:
-                    items.append(ComparisonReport.model_validate_json(row["report_json"]))
+                    try:
+                        items.append(ComparisonReport.model_validate_json(row["report_json"]))
+                    except Exception:
+                        continue
         return items
 
     async def delete_comparison(self, comparison_id: str) -> bool:
